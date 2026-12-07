@@ -1,0 +1,11 @@
+Generation = 100000
+Absolute Fitness = 587492
+Relative Fitness = 95.78
+PSNR (dB) = 23.35
+Guided Loss = 298.7169
+Elapsed Seconds = 142.48
+Algorithm = adaptive_es
+Fitness Mode = redmean
+Num Genes = 150
+Shapes = triangle, circle, rectangle, line
+Error Guidance = True

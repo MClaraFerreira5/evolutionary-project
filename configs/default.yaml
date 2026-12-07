@@ -1,0 +1,37 @@
+# Configurações padrão do Projeto de Arte Evolucionária Geométrica
+
+image:
+  max_dimension: 180          # Redimensiona mantendo proporção para evolução rápida
+
+evolution:
+  algorithm: "adaptive_es"    # Opções: "adaptive_es" (1+lambda) ou "genetic_algo"
+  generations: 10000
+  num_genes: 150
+  shape_types:
+    - "triangle"
+    - "circle"
+    - "rectangle"
+  initial_strength: 1.0
+  min_strength: 0.10
+  medium_rate: 0.15
+  reorder_rate: 0.04
+
+fitness:
+  mode: "perceptual_edge"     # Opções: "perceptual_edge", "redmean", "mse", "l1"
+  edge_weight: 2.0
+  parsimony_weight: 0.0
+  paper_baseline_pct: 91.54   # Meta do artigo original (configs/metrics.txt)
+
+adaptive_es:
+  lambda_offspring: 1
+  progressive_unlock: true
+  use_error_guidance: true
+  guided_respawn_rate: 0.08
+
+genetic_algo:
+  population_size: 30
+  elite_size: 2
+  crossover_rate: 0.80
+  crossover_type: "blend"     # Opções: "blend" (BLX-alpha) ou "spatial" (Corte 2D)
+  tournament_k: 3
+  mutation_rate: 0.04

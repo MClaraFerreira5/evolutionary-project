@@ -1,0 +1,688 @@
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+import threading
+import time
+from tkinter import filedialog, messagebox
+from PIL import Image
+
+from src.algorithms.base import EvolutionaryAlgorithm, GenerationStats
+from src.algorithms.genetic_algo import GeneticAlgorithm
+from src.algorithms.hill_climber import AdaptiveHillClimber
+from src.dna.individual import Individual
+from src.engine.fitness import FitnessEvaluator
+from src.engine.renderer import render_upscaled, save_comparison_panel
+from src.utils.config import (
+    ProjectConfig,
+    create_demo_target_image,
+    load_and_prepare_image,
+)
+
+
+def save_convergence_plot(
+    history: list[GenerationStats],
+    output_path: str | Path,
+    baseline_pct: float = 91.54,
+) -> Path | None:
+    """Gera e salva o gráfico científico de convergência (Relative Fitness % e PSNR dB)."""
+    if not history:
+        return None
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    gens = [s.generation for s in history]
+    rel_fit = [s.relative_fitness for s in history]
+    psnr = [s.psnr_db for s in history]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.8), dpi=150)
+
+    ax1.plot(gens, rel_fit, color="#2563eb", linewidth=2.2, label="Nosso Algoritmo")
+    ax1.axhline(
+        baseline_pct,
+        color="#dc2626",
+        linestyle="--",
+        linewidth=1.5,
+        label=f"Artigo Base ({baseline_pct:.2f}%)",
+    )
+    ax1.set_title("Convergência — Relative Fitness (%)")
+    ax1.set_xlabel("Geração")
+    ax1.set_ylabel("Similaridade (%)")
+    ax1.grid(True, alpha=0.3)
+    ax1.legend(loc="lower right")
+
+    ax2.plot(gens, psnr, color="#059669", linewidth=2.2)
+    ax2.set_title("Qualidade de Reconstrução — PSNR (dB)")
+    ax2.set_xlabel("Geração")
+    ax2.set_ylabel("PSNR (dB)")
+    ax2.grid(True, alpha=0.3)
+
+    fig.tight_layout()
+    fig.savefig(out)
+    plt.close(fig)
+    return out
+
+
+def save_metrics_report(
+    stats: GenerationStats,
+    config: ProjectConfig,
+    output_path: str | Path,
+) -> Path:
+    """Salva resumo textual compatível com o formato do artigo original (configs/metrics.txt)."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        f"Generation = {stats.generation}",
+        f"Absolute Fitness = {int(round(stats.absolute_fitness))}",
+        f"Relative Fitness = {stats.relative_fitness:.2f}",
+        f"PSNR (dB) = {stats.psnr_db:.2f}",
+        f"Guided Loss = {stats.loss:.4f}",
+        f"Elapsed Seconds = {stats.elapsed_sec:.2f}",
+        f"Algorithm = {config.algorithm}",
+        f"Fitness Mode = {config.fitness_mode}",
+        f"Num Genes = {config.num_genes}",
+        f"Shapes = {', '.join(config.shape_types)}",
+        f"Error Guidance = {config.use_error_guidance}",
+    ]
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out
+
+
+def launch_gui(config: ProjectConfig) -> None:
+    """Inicializa a interface gráfica moderna em modo escuro com CustomTkinter."""
+    try:
+        import customtkinter as ctk
+    except ImportError as exc:
+        raise SystemExit(
+            "A biblioteca 'customtkinter' não está instalada neste ambiente.\n"
+            "Ative seu ambiente Conda e execute:\n"
+            "  pip install -r requirements.txt"
+        ) from exc
+
+    ctk.set_appearance_mode("dark")
+    ctk.set_default_color_theme("blue")
+
+    class EvolutionStudioApp(ctk.CTk):
+        DISPLAY_BOX = 360
+
+        def __init__(self, cfg: ProjectConfig) -> None:
+            super().__init__()
+            self.cfg = cfg
+            self.title("Evolutionary Art Studio — Aproximação Geométrica de Imagens")
+            self.geometry("1180x730")
+            self.minsize(1040, 660)
+
+            self.target_pil: Image.Image = create_demo_target_image(
+                self.cfg.max_dimension
+            )
+            self.algo: EvolutionaryAlgorithm | None = None
+            self.evaluator: FitnessEvaluator | None = None
+
+            self._lock = threading.Lock()
+            self._running = False
+            self._worker: threading.Thread | None = None
+            self._latest_best: Individual | None = None
+            self._latest_stats: GenerationStats | None = None
+            self._dirty_frame = False
+
+            self._build_layout(ctk)
+            self._reset_simulation()
+            self.protocol("WM_DELETE_WINDOW", self._on_close)
+            self.after(60, self._poll_ui)
+
+        def _build_layout(self, ctk_mod) -> None:
+            self.grid_columnconfigure(1, weight=1)
+            self.grid_rowconfigure(0, weight=1)
+
+            # Barra lateral de controles
+            sidebar = ctk_mod.CTkScrollableFrame(self, width=300, corner_radius=0)
+            sidebar.grid(row=0, column=0, sticky="nsew")
+
+            ctk_mod.CTkLabel(
+                sidebar,
+                text="EvoArt Studio",
+                font=ctk_mod.CTkFont(size=22, weight="bold"),
+            ).pack(padx=16, pady=(14, 2), anchor="w")
+            ctk_mod.CTkLabel(
+                sidebar,
+                text="Algoritmos Evolucionários",
+                text_color="gray70",
+                font=ctk_mod.CTkFont(size=12),
+            ).pack(padx=16, pady=(0, 12), anchor="w")
+
+            btn_row = ctk_mod.CTkFrame(sidebar, fg_color="transparent")
+            btn_row.pack(fill="x", padx=14, pady=4)
+            ctk_mod.CTkButton(
+                btn_row,
+                text="Carregar Imagem",
+                command=self._choose_image,
+                width=155,
+            ).pack(side="left", padx=(0, 6))
+            ctk_mod.CTkButton(
+                btn_row,
+                text="Demo",
+                fg_color="#475569",
+                hover_color="#334155",
+                command=self._use_demo_image,
+                width=95,
+            ).pack(side="left")
+
+            # Algoritmo
+            ctk_mod.CTkLabel(sidebar, text="Estratégia Evolucionária:").pack(
+                padx=16, pady=(12, 2), anchor="w"
+            )
+            self.algo_var = ctk_mod.StringVar(
+                value="Adaptive (1+λ)"
+                if self.cfg.algorithm == "adaptive_es"
+                else "Algoritmo Genético"
+            )
+            ctk_mod.CTkOptionMenu(
+                sidebar,
+                variable=self.algo_var,
+                values=["Adaptive (1+λ)", "Algoritmo Genético"],
+            ).pack(fill="x", padx=16, pady=2)
+
+            # Função Fitness
+            ctk_mod.CTkLabel(sidebar, text="Função Fitness Guia:").pack(
+                padx=16, pady=(10, 2), anchor="w"
+            )
+            self.fitness_var = ctk_mod.StringVar(value=self.cfg.fitness_mode)
+            ctk_mod.CTkOptionMenu(
+                sidebar,
+                variable=self.fitness_var,
+                values=["perceptual_edge", "redmean", "mse", "l1"],
+            ).pack(fill="x", padx=16, pady=2)
+
+            # Crossover (para o AG)
+            ctk_mod.CTkLabel(sidebar, text="Crossover (para AG):").pack(
+                padx=16, pady=(10, 2), anchor="w"
+            )
+            self.cross_var = ctk_mod.StringVar(value=self.cfg.crossover_type)
+            ctk_mod.CTkOptionMenu(
+                sidebar,
+                variable=self.cross_var,
+                values=["blend", "spatial"],
+            ).pack(fill="x", padx=16, pady=2)
+
+            # Formas Geométricas
+            ctk_mod.CTkLabel(sidebar, text="Primitivas Geométricas (Genes):").pack(
+                padx=16, pady=(12, 4), anchor="w"
+            )
+            shapes_frame = ctk_mod.CTkFrame(sidebar)
+            shapes_frame.pack(fill="x", padx=16, pady=2)
+
+            self.chk_tri = ctk_mod.BooleanVar(
+                value="triangle" in self.cfg.shape_types
+            )
+            self.chk_cir = ctk_mod.BooleanVar(value="circle" in self.cfg.shape_types)
+            self.chk_rec = ctk_mod.BooleanVar(
+                value="rectangle" in self.cfg.shape_types
+            )
+            self.chk_lin = ctk_mod.BooleanVar(value="line" in self.cfg.shape_types)
+
+            ctk_mod.CTkCheckBox(
+                shapes_frame, text="Triângulos", variable=self.chk_tri
+            ).pack(padx=10, pady=(8, 4), anchor="w")
+            ctk_mod.CTkCheckBox(
+                shapes_frame, text="Círculos / Elipses", variable=self.chk_cir
+            ).pack(padx=10, pady=4, anchor="w")
+            ctk_mod.CTkCheckBox(
+                shapes_frame, text="Quadrados / Retângulos", variable=self.chk_rec
+            ).pack(padx=10, pady=4, anchor="w")
+            ctk_mod.CTkCheckBox(
+                shapes_frame, text="Linhas", variable=self.chk_lin
+            ).pack(padx=10, pady=(4, 8), anchor="w")
+
+            # Parâmetros numéricos
+            params_frame = ctk_mod.CTkFrame(sidebar, fg_color="transparent")
+            params_frame.pack(fill="x", padx=16, pady=(10, 4))
+            params_frame.grid_columnconfigure((0, 1), weight=1)
+
+            ctk_mod.CTkLabel(params_frame, text="Nº Formas:").grid(
+                row=0, column=0, sticky="w"
+            )
+            self.genes_entry = ctk_mod.CTkEntry(params_frame, width=105)
+            self.genes_entry.insert(0, str(self.cfg.num_genes))
+            self.genes_entry.grid(row=1, column=0, padx=(0, 6), pady=2, sticky="ew")
+
+            ctk_mod.CTkLabel(params_frame, text="Gerações:").grid(
+                row=0, column=1, sticky="w"
+            )
+            self.gens_entry = ctk_mod.CTkEntry(params_frame, width=105)
+            self.gens_entry.insert(0, str(self.cfg.generations))
+            self.gens_entry.grid(row=1, column=1, padx=(6, 0), pady=2, sticky="ew")
+
+            self.guided_switch = ctk_mod.BooleanVar(value=self.cfg.use_error_guidance)
+            ctk_mod.CTkSwitch(
+                sidebar,
+                text="Mutação Guiada por Erro",
+                variable=self.guided_switch,
+            ).pack(padx=16, pady=(10, 12), anchor="w")
+
+            # Botões de execução
+            self.start_btn = ctk_mod.CTkButton(
+                sidebar,
+                text="▶ Iniciar Evolução",
+                fg_color="#16a34a",
+                hover_color="#15803d",
+                height=38,
+                font=ctk_mod.CTkFont(weight="bold"),
+                command=self._toggle_run,
+            )
+            self.start_btn.pack(fill="x", padx=16, pady=4)
+
+            ctk_mod.CTkButton(
+                sidebar,
+                text="🔄 Aplicar / Reiniciar",
+                fg_color="#475569",
+                hover_color="#334155",
+                command=self._reset_simulation,
+            ).pack(fill="x", padx=16, pady=4)
+
+            ctk_mod.CTkButton(
+                sidebar,
+                text="💾 Exportar Resultado + Gráfico",
+                fg_color="#2563eb",
+                hover_color="#1d4ed8",
+                command=self._export_results,
+            ).pack(fill="x", padx=16, pady=(4, 16))
+
+            # Área principal à direita
+            main_area = ctk_mod.CTkFrame(self, fg_color="transparent")
+            main_area.grid(row=0, column=1, sticky="nsew", padx=20, pady=16)
+            main_area.grid_columnconfigure((0, 1), weight=1)
+            main_area.grid_rowconfigure(2, weight=1)
+
+            # Painel superior de métricas
+            metrics_bar = ctk_mod.CTkFrame(main_area, corner_radius=12)
+            metrics_bar.grid(
+                row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10)
+            )
+            metrics_bar.grid_columnconfigure((0, 1, 2, 3), weight=1)
+
+            self.lbl_gen = ctk_mod.CTkLabel(
+                metrics_bar,
+                text="Geração: 0",
+                font=ctk_mod.CTkFont(size=15, weight="bold"),
+            )
+            self.lbl_gen.grid(row=0, column=0, padx=12, pady=12)
+
+            self.lbl_rel = ctk_mod.CTkLabel(
+                metrics_bar,
+                text="Similaridade: 0.00%",
+                font=ctk_mod.CTkFont(size=16, weight="bold"),
+            )
+            self.lbl_rel.grid(row=0, column=1, padx=12, pady=12)
+
+            self.lbl_psnr = ctk_mod.CTkLabel(
+                metrics_bar,
+                text="PSNR: 0.00 dB",
+                font=ctk_mod.CTkFont(size=15),
+            )
+            self.lbl_psnr.grid(row=0, column=2, padx=12, pady=12)
+
+            self.lbl_time = ctk_mod.CTkLabel(
+                metrics_bar,
+                text="Tempo: 0.0s",
+                font=ctk_mod.CTkFont(size=14),
+            )
+            self.lbl_time.grid(row=0, column=3, padx=12, pady=12)
+
+            # Barra de progresso
+            self.progress = ctk_mod.CTkProgressBar(main_area, height=12)
+            self.progress.grid(
+                row=1, column=0, columnspan=2, sticky="ew", pady=(0, 14)
+            )
+            self.progress.set(0.0)
+
+            # Painéis de imagem (Alvo vs Evolução ao Vivo)
+            left_card = ctk_mod.CTkFrame(main_area, corner_radius=14)
+            left_card.grid(row=2, column=0, sticky="nsew", padx=(0, 8))
+            ctk_mod.CTkLabel(
+                left_card,
+                text="Imagem Alvo (Referência)",
+                font=ctk_mod.CTkFont(size=15, weight="bold"),
+            ).pack(pady=(14, 8))
+            self.target_img_label = ctk_mod.CTkLabel(left_card, text="")
+            self.target_img_label.pack(expand=True, padx=14, pady=14)
+
+            right_card = ctk_mod.CTkFrame(main_area, corner_radius=14)
+            right_card.grid(row=2, column=1, sticky="nsew", padx=(8, 0))
+            ctk_mod.CTkLabel(
+                right_card,
+                text="Imagem Evoluída (Ao Vivo)",
+                font=ctk_mod.CTkFont(size=15, weight="bold"),
+            ).pack(pady=(14, 8))
+            self.gen_img_label = ctk_mod.CTkLabel(right_card, text="")
+            self.gen_img_label.pack(expand=True, padx=14, pady=14)
+
+            self.lbl_status = ctk_mod.CTkLabel(
+                main_area,
+                text=f"Meta do artigo base: {self.cfg.paper_baseline_pct:.2f}% em 10.000 gerações",
+                text_color="gray70",
+            )
+            self.lbl_status.grid(
+                row=3, column=0, columnspan=2, pady=(10, 0), sticky="w"
+            )
+
+        def _display_size(self, w: int, h: int) -> tuple[int, int]:
+            scale = self.DISPLAY_BOX / float(max(w, h))
+            return max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+
+        def _read_ui_config(self) -> bool:
+            shapes = []
+            if self.chk_tri.get():
+                shapes.append("triangle")
+            if self.chk_cir.get():
+                shapes.append("circle")
+            if self.chk_rec.get():
+                shapes.append("rectangle")
+            if self.chk_lin.get():
+                shapes.append("line")
+
+            if not shapes:
+                messagebox.showwarning(
+                    "Formas Geométricas",
+                    "Selecione pelo menos uma forma geométrica!",
+                )
+                self.chk_tri.set(True)
+                shapes = ["triangle"]
+
+            try:
+                num_genes = max(5, int(self.genes_entry.get().strip()))
+                generations = max(10, int(self.gens_entry.get().strip()))
+            except ValueError:
+                messagebox.showerror(
+                    "Valor Inválido",
+                    "Nº de Formas e Gerações devem ser números inteiros.",
+                )
+                return False
+
+            self.cfg.shape_types = shapes
+            self.cfg.num_genes = num_genes
+            self.cfg.generations = generations
+            self.cfg.algorithm = (
+                "adaptive_es"
+                if self.algo_var.get().startswith("Adaptive")
+                else "genetic_algo"
+            )
+            self.cfg.fitness_mode = self.fitness_var.get()
+            self.cfg.crossover_type = self.cross_var.get()
+            self.cfg.use_error_guidance = bool(self.guided_switch.get())
+            return True
+
+        def _stop_worker(self) -> None:
+            self._running = False
+            if self._worker is not None and self._worker.is_alive():
+                self._worker.join(timeout=1.5)
+            self._worker = None
+            self.start_btn.configure(
+                text="▶ Iniciar / Continuar",
+                fg_color="#16a34a",
+                hover_color="#15803d",
+            )
+
+        def _reset_simulation(self) -> None:
+            self._stop_worker()
+            if not self._read_ui_config():
+                return
+
+            self.evaluator = FitnessEvaluator(
+                self.target_pil,
+                mode=self.cfg.fitness_mode,  # type: ignore[arg-type]
+                edge_weight=self.cfg.edge_weight,
+                parsimony_weight=self.cfg.parsimony_weight,
+            )
+
+            if self.cfg.algorithm == "adaptive_es":
+                self.algo = AdaptiveHillClimber(
+                    evaluator=self.evaluator,
+                    num_genes=self.cfg.num_genes,
+                    lambda_offspring=self.cfg.lambda_offspring,
+                    medium_rate=self.cfg.medium_rate,
+                    reorder_rate=self.cfg.reorder_rate,
+                    progressive_unlock=self.cfg.progressive_unlock,
+                    use_error_guidance=self.cfg.use_error_guidance,
+                    guided_respawn_rate=self.cfg.guided_respawn_rate,
+                    shape_types=self.cfg.shape_types,
+                    max_generations=self.cfg.generations,
+                    initial_strength=self.cfg.initial_strength,
+                    min_strength=self.cfg.min_strength,
+                )
+            else:
+                self.algo = GeneticAlgorithm(
+                    evaluator=self.evaluator,
+                    population_size=self.cfg.population_size,
+                    elite_size=self.cfg.elite_size,
+                    crossover_rate=self.cfg.crossover_rate,
+                    crossover_type=self.cfg.crossover_type,  # type: ignore[arg-type]
+                    tournament_k=self.cfg.tournament_k,
+                    mutation_rate=self.cfg.mutation_rate,
+                    medium_rate=self.cfg.medium_rate,
+                    reorder_rate=self.cfg.reorder_rate,
+                    num_genes=self.cfg.num_genes,
+                    shape_types=self.cfg.shape_types,
+                    max_generations=self.cfg.generations,
+                    initial_strength=self.cfg.initial_strength,
+                    min_strength=self.cfg.min_strength,
+                )
+
+            stats = self.algo.record_metrics()
+            with self._lock:
+                self._latest_best = self.algo.best_individual.clone()
+                self._latest_stats = stats
+                self._dirty_frame = True
+
+            # Atualiza imagem alvo na tela
+            disp_size = self._display_size(self.evaluator.width, self.evaluator.height)
+            ctk_target = ctk.CTkImage(
+                light_image=self.target_pil,
+                dark_image=self.target_pil,
+                size=disp_size,
+            )
+            self.target_img_label.configure(image=ctk_target)
+            self.target_img_label.image = ctk_target  # type: ignore[attr-defined]
+            self._render_latest_to_ui()
+
+        def _choose_image(self) -> None:
+            initial_dir = Path("data/input")
+            path = filedialog.askopenfilename(
+                title="Escolher Imagem Alvo",
+                initialdir=str(initial_dir if initial_dir.exists() else Path.cwd()),
+                filetypes=[
+                    ("Imagens", "*.png *.jpg *.jpeg *.bmp *.webp"),
+                    ("Todos os arquivos", "*.*"),
+                ],
+            )
+            if not path:
+                return
+            try:
+                self.target_pil = load_and_prepare_image(
+                    path, max_dimension=self.cfg.max_dimension
+                )
+                self._reset_simulation()
+                self.lbl_status.configure(text=f"Imagem carregada: {Path(path).name}")
+            except Exception as exc:
+                messagebox.showerror("Erro ao abrir imagem", str(exc))
+
+        def _use_demo_image(self) -> None:
+            self.target_pil = create_demo_target_image(self.cfg.max_dimension)
+            self._reset_simulation()
+            self.lbl_status.configure(text="Imagem artística de demonstração ativa.")
+
+        def _toggle_run(self) -> None:
+            if self._running:
+                self._stop_worker()
+                self.lbl_status.configure(text="Evolução pausada.")
+                return
+
+            if self.algo is None:
+                self._reset_simulation()
+            assert self.algo is not None
+
+            if self.algo.generation >= self.cfg.generations:
+                # Permite adicionar mais gerações caso já tenha concluído
+                self.cfg.generations += 5000
+                self.algo.max_generations = self.cfg.generations
+                self.gens_entry.delete(0, "end")
+                self.gens_entry.insert(0, str(self.cfg.generations))
+
+            self._running = True
+            self.start_btn.configure(
+                text="⏸ Pausar Evolução",
+                fg_color="#d97706",
+                hover_color="#b45309",
+            )
+            self.lbl_status.configure(text="Evoluindo formas geométricas...")
+            self._worker = threading.Thread(target=self._evolution_loop, daemon=True)
+            self._worker.start()
+
+        def _evolution_loop(self) -> None:
+            assert self.algo is not None
+            last_ui_push = 0.0
+
+            while self._running and self.algo.generation < self.cfg.generations:
+                improved = self.algo.step()
+                now = time.perf_counter()
+
+                # Salva ponto no histórico de gráfico a cada 100 gerações
+                if (
+                    self.algo.generation % 100 == 0
+                    or self.algo.generation >= self.cfg.generations
+                ):
+                    stats = self.algo.record_metrics()
+                    with self._lock:
+                        self._latest_best = self.algo.best_individual.clone()
+                        self._latest_stats = stats
+                        self._dirty_frame = True
+                    last_ui_push = now
+                elif improved and (now - last_ui_push) >= 0.06:
+                    stats_dict = self.algo.best_individual.get_metrics(self.algo.evaluator)
+                    quick_stats = GenerationStats(
+                        generation=self.algo.generation,
+                        loss=stats_dict["loss"],
+                        absolute_fitness=stats_dict["absolute_fitness"],
+                        relative_fitness=stats_dict["relative_fitness"],
+                        mse=stats_dict["mse"],
+                        psnr_db=stats_dict["psnr_db"],
+                        mutation_strength=self.algo.current_strength,
+                        elapsed_sec=now - self.algo.start_time,
+                    )
+                    with self._lock:
+                        self._latest_best = self.algo.best_individual.clone()
+                        self._latest_stats = quick_stats
+                        self._dirty_frame = True
+                    last_ui_push = now
+
+            self._running = False
+
+        def _render_latest_to_ui(self) -> None:
+            with self._lock:
+                if not self._dirty_frame or self._latest_best is None or self._latest_stats is None:
+                    return
+                best_clone = self._latest_best
+                stats = self._latest_stats
+                self._dirty_frame = False
+
+            assert self.evaluator is not None
+            # Renderiza com escala vetorial 2x para visualização nítida na janela
+            pil_gen = render_upscaled(
+                best_clone,
+                self.evaluator.width,
+                self.evaluator.height,
+                scale=2,
+                bg_color=self.evaluator.mean_bg_color,
+            )
+            disp_size = self._display_size(self.evaluator.width, self.evaluator.height)
+            ctk_gen = ctk.CTkImage(
+                light_image=pil_gen,
+                dark_image=pil_gen,
+                size=disp_size,
+            )
+            self.gen_img_label.configure(image=ctk_gen)
+            self.gen_img_label.image = ctk_gen  # type: ignore[attr-defined]
+
+            self.lbl_gen.configure(
+                text=f"Geração: {stats.generation} / {self.cfg.generations}"
+            )
+            beat_paper = stats.relative_fitness >= self.cfg.paper_baseline_pct
+            self.lbl_rel.configure(
+                text=f"Similaridade: {stats.relative_fitness:.2f}%"
+                + (" 🏆" if beat_paper else ""),
+                text_color="#4ade80" if beat_paper else "white",
+            )
+            self.lbl_psnr.configure(text=f"PSNR: {stats.psnr_db:.2f} dB")
+            self.lbl_time.configure(text=f"Tempo: {stats.elapsed_sec:.1f}s")
+            self.progress.set(
+                min(1.0, stats.generation / max(1, self.cfg.generations))
+            )
+
+        def _poll_ui(self) -> None:
+            self._render_latest_to_ui()
+            if (
+                not self._running
+                and self._worker is not None
+                and not self._worker.is_alive()
+            ):
+                self._worker = None
+                self.start_btn.configure(
+                    text="▶ Continuar (+5000 ger.)",
+                    fg_color="#16a34a",
+                    hover_color="#15803d",
+                )
+                self.lbl_status.configure(
+                    text="Execução concluída! Clique em Exportar para salvar imagens e gráficos."
+                )
+            self.after(60, self._poll_ui)
+
+        def _export_results(self) -> None:
+            if self.algo is None or self.evaluator is None:
+                return
+
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            out_dir = Path("data/output") / f"run_{stamp}"
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            best = self.algo.best_individual.clone()
+            hd_img = render_upscaled(
+                best,
+                self.evaluator.width,
+                self.evaluator.height,
+                scale=3,
+                bg_color=self.evaluator.mean_bg_color,
+            )
+            hd_path = out_dir / "reconstrucao_hd.png"
+            hd_img.save(hd_path)
+
+            save_comparison_panel(
+                self.target_pil, hd_img, out_dir / "comparacao_lado_a_lado.png"
+            )
+            stats = self.algo.record_metrics()
+            save_convergence_plot(
+                self.algo.history,
+                out_dir / "curva_convergencia.png",
+                baseline_pct=self.cfg.paper_baseline_pct,
+            )
+            save_metrics_report(stats, self.cfg, out_dir / "metrics_result.txt")
+
+            messagebox.showinfo(
+                "Exportação Concluída",
+                f"Arquivos salvos em:\n{out_dir}\n\n"
+                f"• reconstrucao_hd.png\n"
+                f"• comparacao_lado_a_lado.png\n"
+                f"• curva_convergencia.png\n"
+                f"• metrics_result.txt ({stats.relative_fitness:.2f}%)",
+            )
+
+        def _on_close(self) -> None:
+            self._stop_worker()
+            self.destroy()
+
+    app = EvolutionStudioApp(config)
+    app.mainloop()
