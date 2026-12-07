@@ -1,0 +1,12 @@
+Generation = 10000
+Absolute Fitness = 3261123
+Relative Fitness = 91.54
+Mutation Probability = 0.11
+Soft Mutation = 2
+Medium mutation = 1
+Medium mutation rate = 0.15
+Chunk Mutation = disable
+Genetic Restructure Rate = 0
+
+
+
