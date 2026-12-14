@@ -8,9 +8,19 @@ from tkinter import filedialog, messagebox
 from PIL import Image
 
 from src.algorithms.base import EvolutionaryAlgorithm, GenerationStats
+from src.algorithms.differential_evo import DifferentialEvolution
 from src.algorithms.genetic_algo import GeneticAlgorithm
 from src.algorithms.hill_climber import AdaptiveHillClimber
+from src.algorithms.tiled_evolution import (
+    TiledEvolution,
+    create_evolution_engine,
+    unwrap_moea,
+)
 from src.dna.individual import Individual
+from src.engine.compression import (
+    serialize_individual,
+    summarize_single_codec_comparison,
+)
 from src.engine.fitness import FitnessEvaluator
 from src.engine.renderer import render_upscaled, save_comparison_panel
 from src.utils.config import (
@@ -18,6 +28,7 @@ from src.utils.config import (
     create_demo_target_image,
     load_and_prepare_image,
 )
+from src.utils.pareto_plots import export_pareto_suite
 
 
 def save_convergence_plot(
@@ -73,6 +84,7 @@ def save_metrics_report(
     stats: GenerationStats,
     config: ProjectConfig,
     output_path: str | Path,
+    algo: EvolutionaryAlgorithm | None = None,
 ) -> Path:
     """Salva resumo textual compatível com o formato do artigo original (configs/metrics.txt)."""
     out = Path(output_path)
@@ -82,6 +94,8 @@ def save_metrics_report(
         f"Absolute Fitness = {int(round(stats.absolute_fitness))}",
         f"Relative Fitness = {stats.relative_fitness:.2f}",
         f"PSNR (dB) = {stats.psnr_db:.2f}",
+        f"SSIM = {stats.ssim:.4f}",
+        f"CIELAB Mean Delta-E = {stats.delta_e_lab:.2f}",
         f"Guided Loss = {stats.loss:.4f}",
         f"Elapsed Seconds = {stats.elapsed_sec:.2f}",
         f"Algorithm = {config.algorithm}",
@@ -89,7 +103,96 @@ def save_metrics_report(
         f"Num Genes = {config.num_genes}",
         f"Shapes = {', '.join(config.shape_types)}",
         f"Error Guidance = {config.use_error_guidance}",
+        f"Self-Adaptive Mutation (jDE-style) = {config.self_adaptive_mutation}",
     ]
+    if isinstance(algo, GeneticAlgorithm) and algo.self_adaptive_mutation:
+        lines.extend(
+            [
+                f"GA Adapted Mean Mutation Rate = {algo.mean_mutation_rate:.4f}",
+                f"GA Adapted Mean Strength = {algo.current_strength:.4f}",
+                f"GA Adapted Mean Medium Rate = {algo.mean_medium_rate:.4f}",
+            ]
+        )
+    elif isinstance(algo, AdaptiveHillClimber) and algo.self_adaptive_mutation:
+        lines.extend(
+            [
+                f"ES Adapted Strength = {algo.current_strength:.4f}",
+                f"ES Adapted Medium Rate = {algo.active_medium_rate:.4f}",
+                f"ES Adapted Respawn Rate = {algo.active_respawn_rate:.4f}",
+            ]
+        )
+    has_de = (
+        config.algorithm in ("jde", "de")
+        or isinstance(algo, DifferentialEvolution)
+        or (isinstance(algo, TiledEvolution) and algo.uses_de)
+    )
+    if has_de:
+        is_jde = (
+            algo.self_adaptive
+            if isinstance(algo, DifferentialEvolution)
+            else (config.algorithm == "jde" and config.de_self_adaptive)
+        )
+        lines.extend(
+            [
+                f"DE Self-Adaptive (jDE) = {is_jde}",
+                f"DE Strategy = {config.de_strategy}",
+                f"DE Crossover Scope = {config.de_crossover_scope}",
+            ]
+        )
+        if isinstance(algo, (DifferentialEvolution, TiledEvolution)):
+            lines.extend(
+                [
+                    f"DE Mean F = {algo.mean_f:.4f}",
+                    f"DE Mean CR = {algo.mean_cr:.4f}",
+                ]
+            )
+    if config.tiling_mode != "off" or isinstance(algo, TiledEvolution):
+        lines.extend(
+            [
+                f"Tiling Mode = {config.tiling_mode}",
+                f"Tile Grid = {config.tile_grid}x{config.tile_grid}",
+                f"Tile Overlap = {config.tile_overlap:.2f}",
+                f"Tile Global Refine Ratio = {config.tile_global_ratio:.2f}",
+            ]
+        )
+    if algo is not None:
+        comp = summarize_single_codec_comparison(
+            algo.best_individual,
+            algo.evaluator,
+            use_zlib=config.mo_use_zlib,
+        )
+        lines.extend(
+            [
+                f"Active Shapes = {comp['active_shapes']}",
+                f"Vector .evg Size (Bytes) = {comp['evg_bytes']}",
+                f"Vector Raw Size (Bytes) = {comp['raw_bytes']}",
+            ]
+        )
+        jp = comp["jpeg"]
+        if jp is not None:
+            tag = "" if jp.within_budget else " [min_jpeg > budget]"
+            lines.append(
+                f"JPEG Same-Budget = {jp.byte_size} B (q={jp.quality}, "
+                f"PSNR={jp.psnr_db:.2f} dB, RelFit={jp.relative_fitness:.2f}%){tag}"
+            )
+        wp = comp["webp"]
+        if wp is not None:
+            tag = "" if wp.within_budget else " [min_webp > budget]"
+            lines.append(
+                f"WebP Same-Budget = {wp.byte_size} B (q={wp.quality}, "
+                f"PSNR={wp.psnr_db:.2f} dB, RelFit={wp.relative_fitness:.2f}%){tag}"
+            )
+    moea_inst = unwrap_moea(algo)
+    if moea_inst is not None:
+        knee = moea_inst.get_knee_solution()
+        lines.extend(
+            [
+                f"MOEA Complexity Metric = {moea_inst.complexity_metric}",
+                f"MOEA Pareto Solutions = {len(moea_inst.get_pareto_front())}",
+                f"MOEA Knee Point = {knee.evg_bytes} B ({knee.active_shapes} shapes, "
+                f"PSNR={knee.psnr_db:.2f} dB, RelFit={knee.relative_fitness:.2f}%)",
+            ]
+        )
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out
 
@@ -177,15 +280,25 @@ def launch_gui(config: ProjectConfig) -> None:
             ctk_mod.CTkLabel(sidebar, text="Estratégia Evolucionária:").pack(
                 padx=16, pady=(12, 2), anchor="w"
             )
-            self.algo_var = ctk_mod.StringVar(
-                value="Adaptive (1+λ)"
-                if self.cfg.algorithm == "adaptive_es"
-                else "Algoritmo Genético"
-            )
+            if self.cfg.algorithm == "adaptive_es":
+                initial_algo_label = "Adaptive (1+λ)"
+            elif self.cfg.algorithm in ("jde", "de"):
+                initial_algo_label = "jDE / Evolução Diferencial"
+            elif self.cfg.algorithm == "moea":
+                initial_algo_label = "Multiobjetivo (NSGA-II + jDE)"
+            else:
+                initial_algo_label = "Algoritmo Genético"
+
+            self.algo_var = ctk_mod.StringVar(value=initial_algo_label)
             ctk_mod.CTkOptionMenu(
                 sidebar,
                 variable=self.algo_var,
-                values=["Adaptive (1+λ)", "Algoritmo Genético"],
+                values=[
+                    "Adaptive (1+λ)",
+                    "Algoritmo Genético",
+                    "jDE / Evolução Diferencial",
+                    "Multiobjetivo (NSGA-II + jDE)",
+                ],
             ).pack(fill="x", padx=16, pady=2)
 
             # Função Fitness
@@ -196,7 +309,7 @@ def launch_gui(config: ProjectConfig) -> None:
             ctk_mod.CTkOptionMenu(
                 sidebar,
                 variable=self.fitness_var,
-                values=["perceptual_edge", "redmean", "mse", "l1"],
+                values=list(FitnessEvaluator.VALID_MODES),
             ).pack(fill="x", padx=16, pady=2)
 
             # Crossover (para o AG)
@@ -208,6 +321,93 @@ def launch_gui(config: ProjectConfig) -> None:
                 sidebar,
                 variable=self.cross_var,
                 values=["blend", "spatial"],
+            ).pack(fill="x", padx=16, pady=2)
+
+            # Variante (para jDE / DE)
+            self._de_variants: dict[str, tuple[str, bool, str]] = {
+                "jDE (current-to-best/1)": ("jde", True, "current-to-best/1"),
+                "jDE (rand/1 — Brest et al.)": ("jde", True, "rand/1"),
+                "jDE (best/1)": ("jde", True, "best/1"),
+                "DE Clássico (current-to-best/1)": ("de", False, "current-to-best/1"),
+                "DE Clássico (rand/1 — F/CR fixos)": ("de", False, "rand/1"),
+            }
+            default_de_label = "jDE (current-to-best/1)"
+            is_cfg_jde = self.cfg.algorithm != "de" and self.cfg.de_self_adaptive
+            for lbl, (_, adapt, strat) in self._de_variants.items():
+                if adapt == is_cfg_jde and strat == self.cfg.de_strategy:
+                    default_de_label = lbl
+                    break
+
+            ctk_mod.CTkLabel(sidebar, text="Variante (para jDE / DE):").pack(
+                padx=16, pady=(10, 2), anchor="w"
+            )
+            self.de_variant_var = ctk_mod.StringVar(value=default_de_label)
+            ctk_mod.CTkOptionMenu(
+                sidebar,
+                variable=self.de_variant_var,
+                values=list(self._de_variants.keys()),
+            ).pack(fill="x", padx=16, pady=2)
+
+            # Tiling Espacial (Zamuda)
+            self._tiling_labels: dict[str, str] = {
+                "Desativado (Global)": "off",
+                "Sobreposição + Global": "overlap_and_global",
+                "Só Sobreposição (Zamuda)": "overlap_only",
+                "Tiling Inicial + Global": "initial_then_global",
+                "Tiling Simples (c/ Costura)": "naive",
+            }
+            default_tiling_lbl = "Desativado (Global)"
+            for t_lbl, t_code in self._tiling_labels.items():
+                if t_code == self.cfg.tiling_mode:
+                    default_tiling_lbl = t_lbl
+                    break
+
+            ctk_mod.CTkLabel(sidebar, text="Tiling Espacial (Zamuda):").pack(
+                padx=16, pady=(10, 2), anchor="w"
+            )
+            self.tiling_var = ctk_mod.StringVar(value=default_tiling_lbl)
+            ctk_mod.CTkOptionMenu(
+                sidebar,
+                variable=self.tiling_var,
+                values=list(self._tiling_labels.keys()),
+            ).pack(fill="x", padx=16, pady=2)
+
+            self._grid_labels: dict[str, int] = {
+                "Grade 2×2 (4 blocos)": 2,
+                "Grade 3×3 (9 blocos)": 3,
+                "Grade 4×4 (16 blocos)": 4,
+            }
+            default_grid_lbl = "Grade 2×2 (4 blocos)"
+            for g_lbl, g_val in self._grid_labels.items():
+                if g_val == self.cfg.tile_grid:
+                    default_grid_lbl = g_lbl
+                    break
+
+            self.tile_grid_var = ctk_mod.StringVar(value=default_grid_lbl)
+            ctk_mod.CTkOptionMenu(
+                sidebar,
+                variable=self.tile_grid_var,
+                values=list(self._grid_labels.keys()),
+            ).pack(fill="x", padx=16, pady=(2, 2))
+
+            # 2º Objetivo do modo Multiobjetivo (Bytes vs Nº de Formas)
+            self._mo_metric_labels: dict[str, str] = {
+                "Tamanho Real (.evg Bytes)": "bytes",
+                "Nº de Formas Ativas": "shapes",
+            }
+            default_mo_lbl = (
+                "Nº de Formas Ativas"
+                if self.cfg.mo_complexity_metric == "shapes"
+                else "Tamanho Real (.evg Bytes)"
+            )
+            ctk_mod.CTkLabel(sidebar, text="2º Objetivo (Multiobjetivo):").pack(
+                padx=16, pady=(10, 2), anchor="w"
+            )
+            self.mo_metric_var = ctk_mod.StringVar(value=default_mo_lbl)
+            ctk_mod.CTkOptionMenu(
+                sidebar,
+                variable=self.mo_metric_var,
+                values=list(self._mo_metric_labels.keys()),
             ).pack(fill="x", padx=16, pady=2)
 
             # Formas Geométricas
@@ -263,7 +463,16 @@ def launch_gui(config: ProjectConfig) -> None:
                 sidebar,
                 text="Mutação Guiada por Erro",
                 variable=self.guided_switch,
-            ).pack(padx=16, pady=(10, 12), anchor="w")
+            ).pack(padx=16, pady=(10, 4), anchor="w")
+
+            self.adaptive_mut_switch = ctk_mod.BooleanVar(
+                value=self.cfg.self_adaptive_mutation
+            )
+            ctk_mod.CTkSwitch(
+                sidebar,
+                text="Auto-Adaptação Taxas (jDE)",
+                variable=self.adaptive_mut_switch,
+            ).pack(padx=16, pady=(4, 12), anchor="w")
 
             # Botões de execução
             self.start_btn = ctk_mod.CTkButton(
@@ -304,35 +513,42 @@ def launch_gui(config: ProjectConfig) -> None:
             metrics_bar.grid(
                 row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10)
             )
-            metrics_bar.grid_columnconfigure((0, 1, 2, 3), weight=1)
+            metrics_bar.grid_columnconfigure((0, 1, 2, 3, 4), weight=1)
 
             self.lbl_gen = ctk_mod.CTkLabel(
                 metrics_bar,
                 text="Geração: 0",
                 font=ctk_mod.CTkFont(size=15, weight="bold"),
             )
-            self.lbl_gen.grid(row=0, column=0, padx=12, pady=12)
+            self.lbl_gen.grid(row=0, column=0, padx=10, pady=12)
 
             self.lbl_rel = ctk_mod.CTkLabel(
                 metrics_bar,
                 text="Similaridade: 0.00%",
                 font=ctk_mod.CTkFont(size=16, weight="bold"),
             )
-            self.lbl_rel.grid(row=0, column=1, padx=12, pady=12)
+            self.lbl_rel.grid(row=0, column=1, padx=10, pady=12)
 
             self.lbl_psnr = ctk_mod.CTkLabel(
                 metrics_bar,
                 text="PSNR: 0.00 dB",
                 font=ctk_mod.CTkFont(size=15),
             )
-            self.lbl_psnr.grid(row=0, column=2, padx=12, pady=12)
+            self.lbl_psnr.grid(row=0, column=2, padx=10, pady=12)
+
+            self.lbl_ssim = ctk_mod.CTkLabel(
+                metrics_bar,
+                text="SSIM: 0.000",
+                font=ctk_mod.CTkFont(size=15),
+            )
+            self.lbl_ssim.grid(row=0, column=3, padx=10, pady=12)
 
             self.lbl_time = ctk_mod.CTkLabel(
                 metrics_bar,
                 text="Tempo: 0.0s",
                 font=ctk_mod.CTkFont(size=14),
             )
-            self.lbl_time.grid(row=0, column=3, padx=12, pady=12)
+            self.lbl_time.grid(row=0, column=4, padx=10, pady=12)
 
             # Barra de progresso
             self.progress = ctk_mod.CTkProgressBar(main_area, height=12)
@@ -407,14 +623,35 @@ def launch_gui(config: ProjectConfig) -> None:
             self.cfg.shape_types = shapes
             self.cfg.num_genes = num_genes
             self.cfg.generations = generations
-            self.cfg.algorithm = (
-                "adaptive_es"
-                if self.algo_var.get().startswith("Adaptive")
-                else "genetic_algo"
-            )
+            selected_algo = self.algo_var.get()
+            if selected_algo.startswith("Adaptive"):
+                self.cfg.algorithm = "adaptive_es"
+            elif selected_algo.startswith("jDE"):
+                algo_code, is_adaptive, strat = self._de_variants.get(
+                    self.de_variant_var.get(),
+                    ("jde", True, "current-to-best/1"),
+                )
+                self.cfg.algorithm = algo_code
+                self.cfg.de_self_adaptive = is_adaptive
+                self.cfg.de_strategy = strat
+            elif selected_algo.startswith("Multiobjetivo"):
+                self.cfg.algorithm = "moea"
+            else:
+                self.cfg.algorithm = "genetic_algo"
+
             self.cfg.fitness_mode = self.fitness_var.get()
             self.cfg.crossover_type = self.cross_var.get()
+            self.cfg.tiling_mode = self._tiling_labels.get(
+                self.tiling_var.get(), "off"
+            )
+            self.cfg.tile_grid = self._grid_labels.get(
+                self.tile_grid_var.get(), 2
+            )
+            self.cfg.mo_complexity_metric = self._mo_metric_labels.get(
+                self.mo_metric_var.get(), "bytes"
+            )
             self.cfg.use_error_guidance = bool(self.guided_switch.get())
+            self.cfg.self_adaptive_mutation = bool(self.adaptive_mut_switch.get())
             return True
 
         def _stop_worker(self) -> None:
@@ -440,38 +677,7 @@ def launch_gui(config: ProjectConfig) -> None:
                 parsimony_weight=self.cfg.parsimony_weight,
             )
 
-            if self.cfg.algorithm == "adaptive_es":
-                self.algo = AdaptiveHillClimber(
-                    evaluator=self.evaluator,
-                    num_genes=self.cfg.num_genes,
-                    lambda_offspring=self.cfg.lambda_offspring,
-                    medium_rate=self.cfg.medium_rate,
-                    reorder_rate=self.cfg.reorder_rate,
-                    progressive_unlock=self.cfg.progressive_unlock,
-                    use_error_guidance=self.cfg.use_error_guidance,
-                    guided_respawn_rate=self.cfg.guided_respawn_rate,
-                    shape_types=self.cfg.shape_types,
-                    max_generations=self.cfg.generations,
-                    initial_strength=self.cfg.initial_strength,
-                    min_strength=self.cfg.min_strength,
-                )
-            else:
-                self.algo = GeneticAlgorithm(
-                    evaluator=self.evaluator,
-                    population_size=self.cfg.population_size,
-                    elite_size=self.cfg.elite_size,
-                    crossover_rate=self.cfg.crossover_rate,
-                    crossover_type=self.cfg.crossover_type,  # type: ignore[arg-type]
-                    tournament_k=self.cfg.tournament_k,
-                    mutation_rate=self.cfg.mutation_rate,
-                    medium_rate=self.cfg.medium_rate,
-                    reorder_rate=self.cfg.reorder_rate,
-                    num_genes=self.cfg.num_genes,
-                    shape_types=self.cfg.shape_types,
-                    max_generations=self.cfg.generations,
-                    initial_strength=self.cfg.initial_strength,
-                    min_strength=self.cfg.min_strength,
-                )
+            self.algo = create_evolution_engine(self.cfg, self.evaluator)
 
             stats = self.algo.record_metrics()
             with self._lock:
@@ -573,6 +779,8 @@ def launch_gui(config: ProjectConfig) -> None:
                         psnr_db=stats_dict["psnr_db"],
                         mutation_strength=self.algo.current_strength,
                         elapsed_sec=now - self.algo.start_time,
+                        ssim=stats_dict["ssim"],
+                        delta_e_lab=stats_dict["delta_e_lab"],
                     )
                     with self._lock:
                         self._latest_best = self.algo.best_individual.clone()
@@ -618,10 +826,23 @@ def launch_gui(config: ProjectConfig) -> None:
                 text_color="#4ade80" if beat_paper else "white",
             )
             self.lbl_psnr.configure(text=f"PSNR: {stats.psnr_db:.2f} dB")
+            self.lbl_ssim.configure(text=f"SSIM: {stats.ssim:.3f}")
             self.lbl_time.configure(text=f"Tempo: {stats.elapsed_sec:.1f}s")
             self.progress.set(
                 min(1.0, stats.generation / max(1, self.cfg.generations))
             )
+            if self._running:
+                moea_live = unwrap_moea(self.algo)
+                if isinstance(self.algo, TiledEvolution) and moea_live is not None:
+                    self.lbl_status.configure(
+                        text=f"{self.algo.phase_label} | {moea_live.pareto_summary_text}"
+                    )
+                elif moea_live is not None:
+                    self.lbl_status.configure(text=moea_live.pareto_summary_text)
+                elif isinstance(self.algo, TiledEvolution):
+                    self.lbl_status.configure(
+                        text=f"Evoluindo ({self.algo.phase_label})..."
+                    )
 
         def _poll_ui(self) -> None:
             self._render_latest_to_ui()
@@ -650,6 +871,15 @@ def launch_gui(config: ProjectConfig) -> None:
             out_dir.mkdir(parents=True, exist_ok=True)
 
             best = self.algo.best_individual.clone()
+            evg_blob = serialize_individual(
+                best,
+                self.evaluator.width,
+                self.evaluator.height,
+                bg_color=self.evaluator.mean_bg_color,
+                use_zlib=self.cfg.mo_use_zlib,
+            )
+            (out_dir / "reconstrucao_vetorial.evg").write_bytes(evg_blob)
+
             hd_img = render_upscaled(
                 best,
                 self.evaluator.width,
@@ -669,7 +899,23 @@ def launch_gui(config: ProjectConfig) -> None:
                 out_dir / "curva_convergencia.png",
                 baseline_pct=self.cfg.paper_baseline_pct,
             )
-            save_metrics_report(stats, self.cfg, out_dir / "metrics_result.txt")
+            save_metrics_report(
+                stats, self.cfg, out_dir / "metrics_result.txt", algo=self.algo
+            )
+
+            extra_lines = f"• reconstrucao_vetorial.evg ({len(evg_blob)} bytes)\n"
+            moea_inst = unwrap_moea(self.algo)
+            if moea_inst is not None:
+                export_pareto_suite(
+                    moea_inst,
+                    out_dir,
+                    baseline_pct=self.cfg.paper_baseline_pct,
+                )
+                extra_lines += (
+                    "• pareto_vs_jpeg_webp.png\n"
+                    "• comparacao_codecs_mesmo_tamanho.png\n"
+                    "• pareto_front.csv & pareto_codec_report.txt\n"
+                )
 
             messagebox.showinfo(
                 "Exportação Concluída",
@@ -677,6 +923,7 @@ def launch_gui(config: ProjectConfig) -> None:
                 f"• reconstrucao_hd.png\n"
                 f"• comparacao_lado_a_lado.png\n"
                 f"• curva_convergencia.png\n"
+                f"{extra_lines}"
                 f"• metrics_result.txt ({stats.relative_fitness:.2f}%)",
             )
 

@@ -1,0 +1,43 @@
+# Byte-compiled / cache Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Ambientes virtuais / Conda
+.venv/
+venv/
+env/
+ENV/
+.conda/
+
+# Caches de testes, linter e tipagem
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Empacotamento / build
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Resultados gerados pelas execuções (preserva a pasta e eventuais .gitkeep)
+data/output/*
+!data/output/.gitkeep
+
+# IDEs e editores
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Arquivos de sistema operacional
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+FLUXO_EVOLUCIONARIO.md
+FLUXO_EVOLUCIONARIO.pdf

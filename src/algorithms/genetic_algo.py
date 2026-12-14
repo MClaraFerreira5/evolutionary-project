@@ -27,6 +27,8 @@ class GeneticAlgorithm(EvolutionaryAlgorithm):
         mutation_rate: float = 0.04,
         medium_rate: float = 0.15,
         reorder_rate: float = 0.05,
+        self_adaptive_mutation: bool = True,
+        tau_mutation: float = 0.10,
         num_genes: int = 120,
         shape_types: Sequence[str] = ("triangle", "circle", "rectangle"),
         max_generations: int = 10000,
@@ -55,6 +57,10 @@ class GeneticAlgorithm(EvolutionaryAlgorithm):
         self.mutation_rate = float(mutation_rate)
         self.medium_rate = float(medium_rate)
         self.reorder_rate = float(reorder_rate)
+        self.self_adaptive_mutation = bool(self_adaptive_mutation)
+        self.tau_mutation = float(tau_mutation)
+
+        self._init_strategy_genes(self.best_individual)
 
         # Inicializa e avalia a população inicial (incluindo o best_individual da base)
         self.population: list[Individual] = [self.best_individual]
@@ -65,16 +71,65 @@ class GeneticAlgorithm(EvolutionaryAlgorithm):
                 height=self.evaluator.height,
                 shape_types=self.shape_types,
             )
+            self._init_strategy_genes(ind)
             ind.evaluate(self.evaluator)
             self.population.append(ind)
 
         self.population.sort(key=lambda ind: ind.fitness or float("inf"))
         self.best_individual = self.population[0].clone()
 
+    def _init_strategy_genes(self, ind: Individual) -> None:
+        ind.mut_rate = self.mutation_rate
+        ind.mut_strength = self.initial_strength
+        ind.med_rate = self.medium_rate
+        ind.reorder_prob = self.reorder_rate
+
+    @property
+    def mean_mutation_rate(self) -> float:
+        if not self.self_adaptive_mutation or not self.population:
+            return self.mutation_rate
+        return sum(ind.mut_rate for ind in self.population) / len(self.population)
+
+    @property
+    def mean_medium_rate(self) -> float:
+        if not self.self_adaptive_mutation or not self.population:
+            return self.medium_rate
+        return sum(ind.med_rate for ind in self.population) / len(self.population)
+
+    @property
+    def current_strength(self) -> float:
+        if self.self_adaptive_mutation and hasattr(self, "population") and self.population:
+            return sum(ind.mut_strength for ind in self.population) / len(self.population)
+        return super().current_strength
+
+    def _mutate_offspring(self, child: Individual, scheduled_strength: float) -> None:
+        if self.self_adaptive_mutation:
+            min_mr = max(0.002, 0.5 / max(1, self.num_genes))
+            child.adapt_mutation_params(
+                tau=self.tau_mutation,
+                min_strength=self.min_strength,
+                max_strength=self.initial_strength,
+                min_mut_rate=min_mr,
+                max_mut_rate=0.20,
+            )
+            child.mutate(
+                mutation_rate=child.mut_rate,
+                strength=child.mut_strength,
+                medium_rate=child.med_rate,
+                reorder_rate=child.reorder_prob,
+            )
+        else:
+            child.mutate(
+                mutation_rate=self.mutation_rate,
+                strength=scheduled_strength,
+                medium_rate=self.medium_rate,
+                reorder_rate=self.reorder_rate,
+            )
+
     def step(self) -> bool:
         """Avança 1 geração completa da população."""
         self.generation += 1
-        strength = self.current_strength
+        scheduled_strength = super().current_strength
         crossover_fn = CROSSOVER_REGISTRY[self.crossover_type]
 
         # 1. Elitismo: preserva os melhores indivíduos intactos
@@ -83,7 +138,7 @@ class GeneticAlgorithm(EvolutionaryAlgorithm):
             ind.clone() for ind in self.population[: self.elite_size]
         ]
 
-        # 2. Seleção, Crossover e Mutação até completar a nova população
+        # 2. Seleção, Crossover e Mutação (auto-adaptativa estilo jDE ou agendada)
         while len(next_pop) < self.population_size:
             parent_a = tournament_selection(self.population, k=self.tournament_k)
             parent_b = tournament_selection(self.population, k=self.tournament_k)
@@ -93,22 +148,12 @@ class GeneticAlgorithm(EvolutionaryAlgorithm):
             else:
                 child1, child2 = parent_a.clone(), parent_b.clone()
 
-            child1.mutate(
-                mutation_rate=self.mutation_rate,
-                strength=strength,
-                medium_rate=self.medium_rate,
-                reorder_rate=self.reorder_rate,
-            )
+            self._mutate_offspring(child1, scheduled_strength)
             child1.evaluate(self.evaluator)
             next_pop.append(child1)
 
             if len(next_pop) < self.population_size:
-                child2.mutate(
-                    mutation_rate=self.mutation_rate,
-                    strength=strength,
-                    medium_rate=self.medium_rate,
-                    reorder_rate=self.reorder_rate,
-                )
+                self._mutate_offspring(child2, scheduled_strength)
                 child2.evaluate(self.evaluator)
                 next_pop.append(child2)
 

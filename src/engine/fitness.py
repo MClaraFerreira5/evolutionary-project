@@ -1,10 +1,87 @@
 from __future__ import annotations
 
-from typing import Literal
+import math
+from typing import Literal, Sequence
 import numpy as np
 from PIL import Image
 
-FitnessMode = Literal["perceptual_edge", "redmean", "mse", "l1"]
+from src.dna.gene import Circle, Gene, Line, Rectangle, _clamp_int
+
+FitnessMode = Literal[
+    "perceptual_edge",
+    "ssim_lab",
+    "ssim",
+    "lab",
+    "redmean",
+    "mse",
+    "l1",
+]
+
+# LUT sRGB [0..255] -> RGB Linear D65 pré-calculada uma única vez para conversão CIELAB ultra-rápida
+_U8_NORM = np.arange(256, dtype=np.float64) / 255.0
+_SRGB_TO_LINEAR_LUT: np.ndarray = np.where(
+    _U8_NORM <= 0.04045,
+    _U8_NORM / 12.92,
+    ((_U8_NORM + 0.055) / 1.055) ** 2.4,
+).astype(np.float32)
+
+# Matriz sRGB Linear -> CIE XYZ já normalizada pelo iluminante padrão D65 (Xn=0.95047, Yn=1.0, Zn=1.08883)
+_M_LIN_TO_XYZ_D65: np.ndarray = (
+    np.array(
+        [
+            [0.4124564, 0.3575761, 0.1804375],
+            [0.2126729, 0.7151522, 0.0721750],
+            [0.0193339, 0.1191920, 0.9503041],
+        ],
+        dtype=np.float32,
+    )
+    / np.array([[0.95047], [1.00000], [1.08883]], dtype=np.float32)
+).T.copy()
+
+
+def rgb_to_cielab(rgb: np.ndarray) -> np.ndarray:
+    """Converte imagem RGB em `[0, 255]` `(H, W, 3)` para o espaço perceptual uniforme CIE L*a*b* (D65)."""
+    idx = np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
+    lin = _SRGB_TO_LINEAR_LUT[idx]
+    xyz_n = lin @ _M_LIN_TO_XYZ_D65
+
+    f_xyz = np.where(
+        xyz_n > 0.008856452,
+        np.cbrt(np.maximum(xyz_n, 0.0)),
+        7.787037 * xyz_n + 0.13793103,
+    )
+    l_star = 116.0 * f_xyz[:, :, 1] - 16.0
+    a_star = 500.0 * (f_xyz[:, :, 0] - f_xyz[:, :, 1])
+    b_star = 200.0 * (f_xyz[:, :, 1] - f_xyz[:, :, 2])
+    return np.stack((l_star, a_star, b_star), axis=-1).astype(np.float32)
+
+
+def _box_filter_1d(arr: np.ndarray, radius: int, axis: int) -> np.ndarray:
+    """Média móvel 1D exata em O(N) via soma acumulada float64 (imune a erro numérico)."""
+    win = 2 * radius + 1
+    pad_spec = [(0, 0)] * arr.ndim
+    pad_spec[axis] = (radius, radius)
+    padded = np.pad(arr, pad_spec, mode="reflect")
+
+    zero_shape = list(padded.shape)
+    zero_shape[axis] = 1
+    zeros = np.zeros(zero_shape, dtype=np.float64)
+    cs = np.cumsum(np.concatenate([zeros, padded], axis=axis), axis=axis, dtype=np.float64)
+
+    sl_hi = [slice(None)] * arr.ndim
+    sl_lo = [slice(None)] * arr.ndim
+    sl_hi[axis] = slice(win, None)
+    sl_lo[axis] = slice(None, -win)
+    return (cs[tuple(sl_hi)] - cs[tuple(sl_lo)]) / float(win)
+
+
+def _smooth_window_2d(arr: np.ndarray, radius: int = 2) -> np.ndarray:
+    """Janela suave 2D B-spline/tent 9x9 (2 passagens separáveis 5x5) aproximando Gaussiana do SSIM."""
+    out = _box_filter_1d(arr, radius=radius, axis=0)
+    out = _box_filter_1d(out, radius=radius, axis=1)
+    out = _box_filter_1d(out, radius=radius, axis=0)
+    out = _box_filter_1d(out, radius=radius, axis=1)
+    return out
 
 
 class FitnessEvaluator:
@@ -14,10 +91,19 @@ class FitnessEvaluator:
     0.0 representa reconstrução idêntica à imagem-alvo).
 
     Para comparação direta com artigos clássicos (onde maior % = melhor), utilize
-    `compute_benchmark_metrics()`, que calcula `absolute_fitness`, `relative_fitness` (%) e `psnr_db`.
+    `compute_benchmark_metrics()`, que calcula `absolute_fitness`, `relative_fitness` (%),
+    `psnr_db`, `ssim` e `delta_e_lab`.
     """
 
-    VALID_MODES = ("perceptual_edge", "redmean", "mse", "l1")
+    VALID_MODES = (
+        "perceptual_edge",
+        "ssim_lab",
+        "ssim",
+        "lab",
+        "redmean",
+        "mse",
+        "l1",
+    )
 
     def __init__(
         self,
@@ -25,6 +111,10 @@ class FitnessEvaluator:
         mode: FitnessMode = "perceptual_edge",
         edge_weight: float = 2.0,
         parsimony_weight: float = 0.0,
+        bg_color: tuple[int, int, int] | None = None,
+        weight_map_override: np.ndarray | None = None,
+        base_canvas: Image.Image | None = None,
+        internal_edges: tuple[bool, bool, bool, bool] | None = None,
     ) -> None:
         if mode not in self.VALID_MODES:
             raise ValueError(
@@ -47,24 +137,120 @@ class FitnessEvaluator:
         self.edge_weight: float = float(edge_weight)
         self.parsimony_weight: float = float(parsimony_weight)
 
-        # Cor média da imagem-alvo (ideal para inicializar o fundo do canvas)
-        mean_rgb = np.mean(self.target_rgb, axis=(0, 1))
-        self.mean_bg_color: tuple[int, int, int] = (
-            int(round(mean_rgb[0])),
-            int(round(mean_rgb[1])),
-            int(round(mean_rgb[2])),
-        )
+        # Cor média da imagem-alvo (ou cor global herdada no modo Tiling)
+        if bg_color is not None:
+            self.mean_bg_color: tuple[int, int, int] = (
+                int(bg_color[0]),
+                int(bg_color[1]),
+                int(bg_color[2]),
+            )
+        else:
+            mean_rgb = np.mean(self.target_rgb, axis=(0, 1))
+            self.mean_bg_color = (
+                int(round(mean_rgb[0])),
+                int(round(mean_rgb[1])),
+                int(round(mean_rgb[2])),
+            )
+
+        # Canvas base contextual (usado no Tiling com sobreposição para compor sobre tiles anteriores)
+        self.base_canvas: Image.Image | None = base_canvas
+        # Bordas internas do tile (has_left, has_right, has_top, has_bottom) para evitar lóbulos cegos fora da ROI
+        self.internal_edges: tuple[bool, bool, bool, bool] | None = internal_edges
 
         # Pré-calcula o mapa de bordas (Sobel) e a matriz de pesos M(x, y) uma única vez
         self.edge_map: np.ndarray = self._compute_sobel_edges(self.target_rgb)
-        raw_weights = 1.0 + self.edge_weight * self.edge_map
-        # Normaliza pela média para manter a escala numérica do erro consistente
-        self.weight_map: np.ndarray = (raw_weights / np.mean(raw_weights)).astype(
-            np.float32
-        )
+        if weight_map_override is not None:
+            self.weight_map: np.ndarray = np.asarray(
+                weight_map_override, dtype=np.float32
+            )
+        else:
+            raw_weights = 1.0 + self.edge_weight * self.edge_map
+            # Normaliza pela média para manter a escala numérica do erro consistente
+            self.weight_map = (raw_weights / np.mean(raw_weights)).astype(np.float32)
 
         # Denominador máximo possível para o Relative Fitness (%) do artigo base
         self._max_l1_error: float = float(self.height * self.width * 3 * 255.0)
+
+        # Pré-cálculo único do alvo em CIE L*a*b* e das estatísticas locais de janela do SSIM
+        self.target_lab: np.ndarray = rgb_to_cielab(self.target_rgb)
+        t64 = self.target_rgb.astype(np.float64)
+        self._ssim_mu_t: np.ndarray = _smooth_window_2d(t64)
+        self._ssim_mu_t_sq: np.ndarray = self._ssim_mu_t * self._ssim_mu_t
+        self._ssim_sigma_t_sq: np.ndarray = np.maximum(
+            0.0, _smooth_window_2d(t64 * t64) - self._ssim_mu_t_sq
+        )
+
+    def constrain_genes_to_tile(self, genes: Sequence[Gene]) -> None:
+        """Mantém formas contidas nas bordas INTERNAS da ROI do tile para que 100% dos pixels
+        desenhados pelo tile sejam avaliados localmente (evitando artefatos na costura global).
+        """
+        if self.internal_edges is None:
+            return
+        has_left, has_right, has_top, has_bottom = self.internal_edges
+        if not (has_left or has_right or has_top or has_bottom):
+            return
+
+        w, h = self.width, self.height
+        max_rx = max(1, w // 2)
+        max_ry = max(1, h // 2)
+
+        for gene in genes:
+            if isinstance(gene, Circle):
+                if has_left or has_right:
+                    gene.rx = min(gene.rx, max_rx)
+                if has_top or has_bottom:
+                    gene.ry = min(gene.ry, max_ry)
+                if has_left and gene.cx - gene.rx < 0:
+                    gene.cx = min(w, gene.rx)
+                if has_right and gene.cx + gene.rx > w:
+                    gene.cx = max(0, w - gene.rx)
+                if has_top and gene.cy - gene.ry < 0:
+                    gene.cy = min(h, gene.ry)
+                if has_bottom and gene.cy + gene.ry > h:
+                    gene.cy = max(0, h - gene.ry)
+
+            elif isinstance(gene, Rectangle):
+                cos_a = abs(math.cos(gene.angle))
+                sin_a = abs(math.sin(gene.angle))
+                ext_x = int(math.ceil(gene.half_w * cos_a + gene.half_h * sin_a))
+                ext_y = int(math.ceil(gene.half_w * sin_a + gene.half_h * cos_a))
+                if (has_left or has_right) and ext_x > max_rx and ext_x > 0:
+                    scale = max_rx / float(ext_x)
+                    gene.half_w = max(1, int(gene.half_w * scale))
+                    gene.half_h = max(1, int(gene.half_h * scale))
+                    ext_x = int(math.ceil(gene.half_w * cos_a + gene.half_h * sin_a))
+                    ext_y = int(math.ceil(gene.half_w * sin_a + gene.half_h * cos_a))
+                if (has_top or has_bottom) and ext_y > max_ry and ext_y > 0:
+                    scale = max_ry / float(ext_y)
+                    gene.half_w = max(1, int(gene.half_w * scale))
+                    gene.half_h = max(1, int(gene.half_h * scale))
+                    ext_x = int(math.ceil(gene.half_w * cos_a + gene.half_h * sin_a))
+                    ext_y = int(math.ceil(gene.half_w * sin_a + gene.half_h * cos_a))
+
+                if has_left and gene.cx - ext_x < 0:
+                    gene.cx = min(w, ext_x)
+                if has_right and gene.cx + ext_x > w:
+                    gene.cx = max(0, w - ext_x)
+                if has_top and gene.cy - ext_y < 0:
+                    gene.cy = min(h, ext_y)
+                if has_bottom and gene.cy + ext_y > h:
+                    gene.cy = max(0, h - ext_y)
+
+            elif isinstance(gene, Line):
+                pad = max(0, gene.thickness // 2)
+                if pad > 0:
+                    min_x = pad if has_left else 0
+                    max_x = max(min_x, w - pad) if has_right else w
+                    min_y = pad if has_top else 0
+                    max_y = max(min_y, h - pad) if has_bottom else h
+                    gene.p1 = (
+                        _clamp_int(gene.p1[0], min_x, max_x),
+                        _clamp_int(gene.p1[1], min_y, max_y),
+                    )
+                    gene.p2 = (
+                        _clamp_int(gene.p2[0], min_x, max_x),
+                        _clamp_int(gene.p2[1], min_y, max_y),
+                    )
 
     @staticmethod
     def _compute_sobel_edges(rgb: np.ndarray) -> np.ndarray:
@@ -108,6 +294,31 @@ class FitnessEvaluator:
         # Soma dos pesos dos canais (2+r/256 + 4 + 2+(255-r)/256) ≈ 9.0
         return dist_sq / 9.0
 
+    def compute_ssim(self, rendered_rgb: np.ndarray) -> float:
+        """Calcula o índice de similaridade estrutural SSIM multicanal em [-1.0, 1.0] (Wang et al., 2004)."""
+        x64 = rendered_rgb.astype(np.float64)
+        mu_x = _smooth_window_2d(x64)
+        mu_x_sq = mu_x * mu_x
+        sigma_x_sq = np.maximum(0.0, _smooth_window_2d(x64 * x64) - mu_x_sq)
+        sigma_xt = _smooth_window_2d(x64 * self.target_rgb) - (
+            mu_x * self._ssim_mu_t
+        )
+
+        c1 = 6.5025   # (0.01 * 255)^2
+        c2 = 58.5225  # (0.03 * 255)^2
+
+        num = (2.0 * mu_x * self._ssim_mu_t + c1) * (2.0 * sigma_xt + c2)
+        den = (mu_x_sq + self._ssim_mu_t_sq + c1) * (
+            sigma_x_sq + self._ssim_sigma_t_sq + c2
+        )
+        return float(np.mean(num / den))
+
+    def _cielab_sq_error(self, rendered_rgb: np.ndarray) -> np.ndarray:
+        """Erro quadrático perceptual Delta-E*76 no espaço uniforme CIE L*a*b* por pixel."""
+        rendered_lab = rgb_to_cielab(rendered_rgb)
+        diff_lab = rendered_lab - self.target_lab
+        return np.sum(diff_lab * diff_lab, axis=2)
+
     def evaluate(
         self,
         rendered_rgb: np.ndarray,
@@ -117,6 +328,18 @@ class FitnessEvaluator:
         if self.mode == "perceptual_edge":
             pixel_error = self._perceptual_redmean_sq(rendered_rgb)
             loss = float(np.mean(pixel_error * self.weight_map))
+        elif self.mode == "ssim_lab":
+            lab_de = np.sqrt(np.maximum(0.0, self._cielab_sq_error(rendered_rgb)))
+            ssim_val = self.compute_ssim(rendered_rgb)
+            loss = 0.5 * float(np.mean(lab_de * self.weight_map)) + 0.5 * max(
+                0.0, (1.0 - ssim_val) * 100.0
+            )
+        elif self.mode == "ssim":
+            ssim_val = self.compute_ssim(rendered_rgb)
+            loss = max(0.0, (1.0 - ssim_val) * 100.0)
+        elif self.mode == "lab":
+            lab_sq = self._cielab_sq_error(rendered_rgb)
+            loss = float(np.mean(lab_sq))
         elif self.mode == "redmean":
             pixel_error = self._perceptual_redmean_sq(rendered_rgb)
             loss = float(np.mean(pixel_error))
@@ -138,12 +361,14 @@ class FitnessEvaluator:
         rendered_rgb: np.ndarray,
         num_active_genes: int = 0,
     ) -> dict[str, float]:
-        """Calcula as métricas de comparação científica com o artigo original:
+        """Calcula as métricas de comparação científica com a literatura:
         - `loss`: valor da função guia atual
         - `absolute_fitness`: soma da diferença absoluta L1 em todos os canais (padrão EvoLisa/artigo)
         - `relative_fitness`: similaridade percentual [0.0, 100.0]% (ex: 91.54% no artigo)
         - `mse`: erro quadrático médio padrão em RGB
         - `psnr_db`: Peak Signal-to-Noise Ratio em decibéis (métrica acadêmica de reconstrução)
+        - `ssim`: Structural Similarity Index em [-1.0, 1.0] (1.0 = estrutura idêntica)
+        - `delta_e_lab`: distância perceptual média Delta-E* no espaço CIE L*a*b*
         """
         abs_diff = np.abs(rendered_rgb - self.target_rgb)
         absolute_fitness = float(np.sum(abs_diff))
@@ -156,6 +381,9 @@ class FitnessEvaluator:
             if mse <= 1e-10
             else float(10.0 * np.log10((255.0**2) / mse))
         )
+        ssim_val = self.compute_ssim(rendered_rgb)
+        lab_sq = self._cielab_sq_error(rendered_rgb)
+        delta_e = float(np.mean(np.sqrt(np.maximum(0.0, lab_sq))))
 
         return {
             "loss": self.evaluate(rendered_rgb, num_active_genes=num_active_genes),
@@ -163,4 +391,6 @@ class FitnessEvaluator:
             "relative_fitness": relative_fitness,
             "mse": mse,
             "psnr_db": psnr_db,
+            "ssim": ssim_val,
+            "delta_e_lab": delta_e,
         }

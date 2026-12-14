@@ -20,6 +20,8 @@ class GenerationStats:
     psnr_db: float
     mutation_strength: float
     elapsed_sec: float
+    ssim: float = 0.0
+    delta_e_lab: float = 0.0
 
 
 class EvolutionaryAlgorithm:
@@ -84,6 +86,8 @@ class EvolutionaryAlgorithm:
             psnr_db=metrics["psnr_db"],
             mutation_strength=self.current_strength,
             elapsed_sec=time.perf_counter() - self.start_time,
+            ssim=metrics["ssim"],
+            delta_e_lab=metrics["delta_e_lab"],
         )
         self.history.append(stats)
         return stats

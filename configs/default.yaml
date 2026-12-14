@@ -4,7 +4,7 @@ image:
   max_dimension: 180          # Redimensiona mantendo proporção para evolução rápida
 
 evolution:
-  algorithm: "adaptive_es"    # Opções: "adaptive_es" (1+lambda) ou "genetic_algo"
+  algorithm: "adaptive_es"    # Opções: "adaptive_es", "genetic_algo", "jde", "de" ou "moea"
   generations: 10000
   num_genes: 150
   shape_types:
@@ -15,9 +15,11 @@ evolution:
   min_strength: 0.10
   medium_rate: 0.15
   reorder_rate: 0.04
+  self_adaptive_mutation: true  # Auto-adapta taxas e amplitudes de mutação estilo jDE (Brest et al.)
+  tau_mutation: 0.10            # Probabilidade tau de perturbar taxas endógenas a cada passo
 
 fitness:
-  mode: "perceptual_edge"     # Opções: "perceptual_edge", "redmean", "mse", "l1"
+  mode: "perceptual_edge"     # Opções: "perceptual_edge", "ssim_lab", "ssim", "lab", "redmean", "mse", "l1"
   edge_weight: 2.0
   parsimony_weight: 0.0
   paper_baseline_pct: 91.54   # Meta do artigo original (configs/metrics.txt)
@@ -35,3 +37,27 @@ genetic_algo:
   crossover_type: "blend"     # Opções: "blend" (BLX-alpha) ou "spatial" (Corte 2D)
   tournament_k: 3
   mutation_rate: 0.04
+
+jde:
+  population_size: 30
+  self_adaptive: true         # true = jDE auto-adaptativo (Brest et al.), false = DE clássico
+  strategy: "current-to-best/1" # Opções: "rand/1", "current-to-best/1", "best/1"
+  crossover_scope: "bin"      # Opções: "bin" (escalar clássico) ou "gene" (por primitiva)
+  f_init: 0.50
+  cr_init: 0.90
+  f_lower: 0.10
+  f_upper: 0.90
+  tau_f: 0.10
+  tau_cr: 0.10
+
+tiling:
+  mode: "off"                 # Opções: "off", "overlap_and_global", "overlap_only", "initial_then_global", "naive"
+  grid_size: 2                # Grade G x G (ex: 2 -> 2x2 = 4 tiles; 3 -> 3x3 = 9 tiles)
+  overlap: 0.20               # Margem de sobreposição nas bordas internas (elimina a costura de Zamuda)
+  global_refine_ratio: 0.30   # Fração final das gerações dedicada ao refinamento global no canvas inteiro
+
+multiobjective:
+  population_size: 36
+  complexity_metric: "bytes"  # 2º objetivo: "bytes" (tamanho real .evg) ou "shapes" (nº de formas ativas)
+  archive_limit: 120          # Máximo de soluções Pareto-ótimas mantidas no arquivo externo
+  use_zlib: true              # Compressão Deflate no binário .evg (comparação justa com JPEG e WebP)

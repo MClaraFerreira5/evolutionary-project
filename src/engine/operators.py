@@ -104,6 +104,31 @@ def _blend_two_genes(ga: Gene, gb: Gene, alpha: float) -> Gene:
     return ga.clone()
 
 
+def _inherit_strategy_params(
+    child1: Individual,
+    child2: Individual,
+    parent_a: Individual,
+    parent_b: Individual,
+) -> None:
+    """Propaga/interpola parâmetros endógenos de mutação (estilo jDE) dos pais para os filhos."""
+    w = random.random()
+    child1.mut_rate = w * parent_a.mut_rate + (1.0 - w) * parent_b.mut_rate
+    child2.mut_rate = (1.0 - w) * parent_a.mut_rate + w * parent_b.mut_rate
+
+    child1.mut_strength = w * parent_a.mut_strength + (1.0 - w) * parent_b.mut_strength
+    child2.mut_strength = (1.0 - w) * parent_a.mut_strength + w * parent_b.mut_strength
+
+    child1.med_rate = parent_a.med_rate if random.random() < 0.5 else parent_b.med_rate
+    child2.med_rate = parent_b.med_rate if random.random() < 0.5 else parent_a.med_rate
+
+    child1.reorder_prob = (
+        parent_a.reorder_prob if random.random() < 0.5 else parent_b.reorder_prob
+    )
+    child2.reorder_prob = (
+        parent_b.reorder_prob if random.random() < 0.5 else parent_a.reorder_prob
+    )
+
+
 def blend_crossover(
     parent_a: Individual,
     parent_b: Individual,
@@ -131,7 +156,9 @@ def blend_crossover(
                 child1_genes.append(gb.clone())
                 child2_genes.append(ga.clone())
 
-    return Individual(child1_genes), Individual(child2_genes)
+    c1, c2 = Individual(child1_genes), Individual(child2_genes)
+    _inherit_strategy_params(c1, c2, parent_a, parent_b)
+    return c1, c2
 
 def _normalize_gene_count(
     genes: list[Gene],
@@ -182,7 +209,9 @@ def spatial_crossover(
     child1_genes = _normalize_gene_count(a_first + b_second, target_len, pool)
     child2_genes = _normalize_gene_count(b_first + a_second, target_len, pool)
 
-    return Individual(child1_genes), Individual(child2_genes)
+    c1, c2 = Individual(child1_genes), Individual(child2_genes)
+    _inherit_strategy_params(c1, c2, parent_a, parent_b)
+    return c1, c2
 
 
 CROSSOVER_REGISTRY = {
