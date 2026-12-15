@@ -34,6 +34,18 @@ VALID_TILING_MODES: tuple[str, ...] = (
     "naive",
 )
 
+TileAlgoFactory = Callable[
+    [
+        FitnessEvaluator,
+        int,
+        int,
+        bool,
+        bool,
+        Callable[[Individual | None], None] | None,
+    ],
+    EvolutionaryAlgorithm,
+]
+
 
 def shift_gene_to_global(
     gene: Gene,
@@ -120,22 +132,17 @@ class TileContext:
 
 
 class TiledEvolution(EvolutionaryAlgorithm):
-    """Motor de Tiling Espacial inspirado em Zamuda & Brest para evolução geométrica de imagens.
+    """Motor de Tiling Espacial (Zamuda & Brest) contabilizado estritamente por FES.
 
-    Resolve o problema clássico das 'costuras visíveis' (seams) entre blocos independentes
-    por meio de dois mecanismos complementares (utilizáveis juntos ou isoladamente):
-      1. **Tiling com Sobreposição + Backdrop Contextual (`overlap > 0`)**: cada bloco se estende
-         além das fronteiras da grade (`+overlap`) permitindo que formas cruzem as divisas, e
-         renderiza sobre a composição RGBA acumulada dos blocos anteriores.
-      2. **Fase 2 de Refinamento Global (`global_refine_ratio > 0`)**: após a convergência local
-         acelerada em baixa dimensionalidade na Fase 1, costura todas as populações/indivíduos
-         para o canvas global completo e refina a imagem inteira sem fronteiras.
+    Divide o orçamento `max_fes` entre a Fase 1 (evolução nos blocos locais em baixa
+    dimensionalidade, consumindo `phase1_fes`) e a Fase 2 (refinamento global no canvas
+    completo nos `max_fes - phase1_fes` restantes).
     """
 
     def __init__(
         self,
         evaluator: FitnessEvaluator,
-        algo_factory: Callable[[FitnessEvaluator, int, int, bool], EvolutionaryAlgorithm],
+        algo_factory: TileAlgoFactory,
         tiling_mode: TilingMode = "overlap_and_global",
         grid_size: int = 2,
         overlap: float = 0.20,
@@ -143,9 +150,11 @@ class TiledEvolution(EvolutionaryAlgorithm):
         backdrop_refresh_interval: int = 15,
         num_genes: int = 150,
         shape_types: Sequence[str] = ("triangle", "circle", "rectangle"),
-        max_generations: int = 10000,
+        max_fes: int | None = None,
+        max_generations: int = 100000,
         initial_strength: float = 1.0,
         min_strength: float = 0.10,
+        eval_observer: Callable[[Individual | None], None] | None = None,
     ) -> None:
         if tiling_mode not in VALID_TILING_MODES or tiling_mode == "off":
             raise ValueError(
@@ -156,33 +165,30 @@ class TiledEvolution(EvolutionaryAlgorithm):
             evaluator=evaluator,
             num_genes=num_genes,
             shape_types=shape_types,
+            max_fes=max_fes,
             max_generations=max_generations,
             initial_strength=initial_strength,
             min_strength=min_strength,
+            init_random_best=False,
+            eval_observer=eval_observer,
         )
 
         self.algo_factory = algo_factory
         self.tiling_mode: TilingMode = tiling_mode
         self.backdrop_refresh_interval = max(1, int(backdrop_refresh_interval))
 
-        # Garante que todo bloco receba ao menos 2 genes
         max_valid_grid = max(1, int(math.isqrt(max(1, self.num_genes // 2))))
         self.grid_size = max(1, min(int(grid_size), max_valid_grid))
 
-        # Resolve parâmetros efetivos conforme o modo científico selecionado
         if tiling_mode == "overlap_and_global":
-            self.eff_overlap = (
-                min(0.45, float(overlap)) if overlap > 0.0 else 0.20
-            )
+            self.eff_overlap = min(0.45, float(overlap)) if overlap > 0.0 else 0.20
             self.eff_global_ratio = (
                 min(0.90, float(global_refine_ratio))
                 if global_refine_ratio > 0.0
                 else 0.30
             )
         elif tiling_mode == "overlap_only":
-            self.eff_overlap = (
-                min(0.45, float(overlap)) if overlap > 0.0 else 0.20
-            )
+            self.eff_overlap = min(0.45, float(overlap)) if overlap > 0.0 else 0.20
             self.eff_global_ratio = 0.0
         elif tiling_mode == "initial_then_global":
             self.eff_overlap = 0.0
@@ -191,31 +197,59 @@ class TiledEvolution(EvolutionaryAlgorithm):
                 if global_refine_ratio > 0.0
                 else 0.30
             )
-        else:  # "naive" (baseline de Zamuda sem sobreposição e sem fase global)
+        else:  # "naive"
             self.eff_overlap = 0.0
             self.eff_global_ratio = 0.0
 
-        if self.eff_global_ratio > 0.0 and self.max_generations >= 4:
-            self.phase1_generations = max(
+        if self.eff_global_ratio > 0.0 and self.max_fes >= 8:
+            self.phase1_fes = max(
                 1,
                 min(
-                    self.max_generations - 1,
-                    int(round(self.max_generations * (1.0 - self.eff_global_ratio))),
+                    self.max_fes - 1,
+                    int(round(self.max_fes * (1.0 - self.eff_global_ratio))),
                 ),
             )
         else:
-            self.phase1_generations = self.max_generations
+            self.phase1_fes = self.max_fes
 
         self._in_global_phase: bool = False
         self._global_algo: EvolutionaryAlgorithm | None = None
         self._tiles_dirty_for_backdrop: bool = False
+        self._tiles_ready: bool = False
+        self._tile_cursor: int = 0
 
         self.tiles: list[TileContext] = self._build_tiles()
+        self._tiles_ready = True
         if self.eff_overlap > 0.0 and len(self.tiles) > 1:
             self._refresh_contextual_backdrops()
 
         self.best_individual = self._stitch_best_individual()
         self.best_individual.evaluate(self.evaluator, force=True)
+
+    def _on_tile_eval(self, _cand: Individual | None) -> None:
+        """Recebe cada avaliação individual de qualquer tile da Fase 1."""
+        self.fes += 1
+        if self._eval_observer is not None:
+            self._eval_observer(None)
+        if self._tiles_ready:
+            self._check_pending_checkpoints()
+
+    def _on_global_eval(self, cand: Individual | None) -> None:
+        """Recebe cada avaliação individual da Fase 2 global."""
+        self._notify_evaluation(cand)
+
+    def _prepare_before_checkpoint(self) -> None:
+        """Garante que `self.best_individual` reflita o mosaico costurado mais recente na Fase 1."""
+        if not self._in_global_phase and self._tiles_ready:
+            stitched = self._stitch_best_individual()
+            loss = stitched.evaluate(self.evaluator)
+            cur_loss = (
+                self.best_individual.fitness
+                if (self.best_individual.genes and self.best_individual.fitness is not None)
+                else float("inf")
+            )
+            if loss <= cur_loss:
+                self.best_individual = stitched
 
     @property
     def in_global_phase(self) -> bool:
@@ -269,9 +303,6 @@ class TiledEvolution(EvolutionaryAlgorithm):
         self,
         core_boxes: list[tuple[int, int, int, int]],
     ) -> list[int]:
-        """Distribui `self.num_genes` entre os tiles combinando cota mínima uniforme
-        com peso proporcional à energia de erro residual x bordas Sobel de cada região.
-        """
         m = len(core_boxes)
         if m == 1:
             return [self.num_genes]
@@ -289,22 +320,21 @@ class TiledEvolution(EvolutionaryAlgorithm):
         counts = [floor_per_tile] * m
         remaining = self.num_genes - sum(counts)
         if remaining <= 0:
-            # Caso extremo de pouquíssimos genes
             counts = [self.num_genes // m] * m
             for idx in range(self.num_genes % m):
                 counts[idx] += 1
             return counts
 
         total_score = sum(scores)
-        exact_Shares = [remaining * (s / total_score) for s in scores]
-        floors = [int(math.floor(val)) for val in exact_Shares]
+        exact_shares = [remaining * (s / total_score) for s in scores]
+        floors = [int(math.floor(val)) for val in exact_shares]
         for idx in range(m):
             counts[idx] += floors[idx]
 
         leftover = self.num_genes - sum(counts)
         remainders = sorted(
             range(m),
-            key=lambda idx: exact_Shares[idx] - floors[idx],
+            key=lambda idx: exact_shares[idx] - floors[idx],
             reverse=True,
         )
         for idx in remainders[:leftover]:
@@ -315,6 +345,8 @@ class TiledEvolution(EvolutionaryAlgorithm):
     def _build_tiles(self) -> list[TileContext]:
         w, h = self.evaluator.width, self.evaluator.height
         g = self.grid_size
+        num_tiles = g * g
+        per_tile_fes = max(4, self.phase1_fes // max(1, num_tiles))
 
         core_boxes: list[tuple[int, int, int, int]] = []
         expanded_boxes: list[tuple[int, int, int, int]] = []
@@ -353,12 +385,7 @@ class TiledEvolution(EvolutionaryAlgorithm):
             if w_mean > 1e-6:
                 sub_weights /= w_mean
 
-            internal_edges = (
-                x0 > 0,
-                x1 < w,
-                y0 > 0,
-                y1 < h,
-            )
+            internal_edges = (x0 > 0, x1 < w, y0 > 0, y1 < h)
 
             sub_eval = FitnessEvaluator(
                 sub_target,
@@ -369,11 +396,14 @@ class TiledEvolution(EvolutionaryAlgorithm):
                 weight_map_override=sub_weights,
                 internal_edges=internal_edges,
             )
+            rem_init = max(1, self.max_fes - self.fes)
             sub_algo = self.algo_factory(
                 sub_eval,
                 g_count,
-                self.phase1_generations,
+                min(per_tile_fes, rem_init),
                 False,
+                False,
+                self._on_tile_eval,
             )
 
             tiles.append(
@@ -394,15 +424,12 @@ class TiledEvolution(EvolutionaryAlgorithm):
         return tiles
 
     def _refresh_contextual_backdrops(self) -> None:
-        """Atualiza o canvas base contextual de cada tile com a renderização acumulada
-        dos tiles anteriores em uma única passagem de composição RGBA.
-        """
         w, h = self.evaluator.width, self.evaluator.height
         cum_canvas = Image.new("RGB", (w, h), self.evaluator.mean_bg_color)
         draw = ImageDraw.Draw(cum_canvas, "RGBA")
 
         for idx, tile in enumerate(self.tiles):
-            if idx > 0:
+            if idx > 0 and tile.algo.best_individual.genes:
                 tile.evaluator.base_canvas = cum_canvas.crop(
                     (tile.x0, tile.y0, tile.x1, tile.y1)
                 )
@@ -410,11 +437,11 @@ class TiledEvolution(EvolutionaryAlgorithm):
 
                 if isinstance(tile.algo, AdaptiveHillClimber):
                     tile.algo._refresh_best_cache()
-                elif isinstance(tile.algo, DifferentialEvolution):
+                elif isinstance(tile.algo, DifferentialEvolution) and tile.algo.population:
                     for ind in tile.algo.population:
                         ind.evaluate(tile.evaluator, force=True)
                     tile.algo.best_idx = min(
-                        range(tile.algo.population_size),
+                        range(len(tile.algo.population)),
                         key=lambda k: tile.algo.population[k].fitness
                         if tile.algo.population[k].fitness is not None
                         else float("inf"),
@@ -422,7 +449,7 @@ class TiledEvolution(EvolutionaryAlgorithm):
                     tile.algo.best_individual = tile.algo.population[
                         tile.algo.best_idx
                     ].clone()
-                elif isinstance(tile.algo, GeneticAlgorithm):
+                elif isinstance(tile.algo, GeneticAlgorithm) and tile.algo.population:
                     for ind in tile.algo.population:
                         ind.evaluate(tile.evaluator, force=True)
                     tile.algo.population.sort(
@@ -438,16 +465,28 @@ class TiledEvolution(EvolutionaryAlgorithm):
         self._tiles_dirty_for_backdrop = False
 
     def _stitch_best_individual(self) -> Individual:
-        """Costura (stitches) os melhores genes de todos os tiles em um único `Individual` global."""
         w, h = self.evaluator.width, self.evaluator.height
         global_genes: list[Gene] = []
         for tile in self.tiles:
-            for gene in tile.algo.best_individual.genes:
-                global_genes.append(shift_gene_to_global(gene, tile.x0, tile.y0, w, h))
+            if tile.algo.best_individual.genes:
+                for gene in tile.algo.best_individual.genes:
+                    global_genes.append(
+                        shift_gene_to_global(gene, tile.x0, tile.y0, w, h)
+                    )
+            else:
+                fallback = Individual.create_random(
+                    tile.num_genes,
+                    tile.evaluator.width,
+                    tile.evaluator.height,
+                    shape_types=self.shape_types,
+                )
+                for gene in fallback.genes:
+                    global_genes.append(
+                        shift_gene_to_global(gene, tile.x0, tile.y0, w, h)
+                    )
         return Individual(global_genes)
 
     def _stitch_population_member(self, rank_idx: int) -> Individual:
-        """Costura o indivíduo de posição `rank_idx` de cada tile populacional (GA / jDE / DE)."""
         w, h = self.evaluator.width, self.evaluator.height
         stitched_genes: list[Gene] = []
         for tile in self.tiles:
@@ -469,27 +508,33 @@ class TiledEvolution(EvolutionaryAlgorithm):
         return Individual(stitched_genes)
 
     def _transition_to_global_phase(self) -> None:
-        """Converte o estado evoluído nos blocos locais em uma fase de refinamento global unificada."""
+        """Costura o estado evoluído nos blocos locais para a Fase 2 global sem desperdiçar FES."""
+        self._prepare_before_checkpoint()
         self._in_global_phase = True
+        rem_fes = max(1, self.max_fes - self.fes)
+
         global_algo = self.algo_factory(
             self.evaluator,
             self.num_genes,
-            self.max_generations,
+            rem_fes,
             True,
+            True,  # skip_init_eval=True -> zero FES gastos com população aleatória descartável
+            None,
         )
         global_algo.generation = self.generation
+        global_algo._eval_observer = self._on_global_eval
 
         champion = self.best_individual.clone()
         champion.evaluate(self.evaluator, force=True)
 
         if isinstance(global_algo, AdaptiveHillClimber):
-            # Garante que todos os genes já evoluídos nos tiles permaneçam desbloqueados
             global_algo.progressive_unlock = False
             global_algo.best_individual = champion
             global_algo._refresh_best_cache()
 
         elif isinstance(global_algo, DifferentialEvolution):
-            np_size = global_algo.population_size
+            target_np = max(4, min(global_algo.population_size, max(4, rem_fes)))
+            global_algo.population_size = target_np
             new_vectors: list[np.ndarray] = []
             new_pop: list[Individual] = []
             new_f: list[float] = []
@@ -499,23 +544,41 @@ class TiledEvolution(EvolutionaryAlgorithm):
                 t.algo for t in self.tiles if isinstance(t.algo, DifferentialEvolution)
             ]
 
-            for k in range(np_size):
+            for k in range(target_np):
+                if k > 0 and self.fes >= self.max_fes:
+                    # Completa sem gastar FES extra clonando o campeão já avaliado
+                    vec_c = global_algo.codec.encode_individual(
+                        champion, randomize_latent=False
+                    )
+                    new_vectors.append(vec_c)
+                    new_pop.append(champion.clone())
+                    new_f.append(global_algo.f_init)
+                    new_cr.append(global_algo.cr_init)
+                    continue
+
                 if k == 0:
-                    cand = champion.clone()
+                    vec = global_algo.codec.encode_individual(
+                        champion, randomize_latent=True
+                    )
+                    dec = global_algo.codec.decode_individual(vec)
+                    dec.evaluate(self.evaluator)
+                    global_algo._notify_evaluation(dec)
                 else:
                     cand = self._stitch_population_member(k)
-                    # Leve perturbação na metade inferior garante diversidade diferencial global
-                    if k >= np_size // 2:
+                    if k >= target_np // 2:
                         cand.mutate(
                             mutation_rate=0.08,
                             strength=0.18,
                             medium_rate=0.10,
                             reorder_rate=0.02,
                         )
+                    vec = global_algo.codec.encode_individual(
+                        cand, randomize_latent=True
+                    )
+                    dec = global_algo.codec.decode_individual(vec)
+                    dec.evaluate(self.evaluator)
+                    global_algo._notify_evaluation(dec)
 
-                vec = global_algo.codec.encode_individual(cand, randomize_latent=True)
-                dec = global_algo.codec.decode_individual(vec)
-                dec.evaluate(self.evaluator)
                 new_vectors.append(vec)
                 new_pop.append(dec)
 
@@ -537,12 +600,12 @@ class TiledEvolution(EvolutionaryAlgorithm):
             global_algo.f_values = new_f
             global_algo.cr_values = new_cr
             global_algo.best_idx = min(
-                range(np_size),
-                key=lambda idx: global_algo.population[idx].fitness
-                if global_algo.population[idx].fitness is not None
+                range(len(new_pop)),
+                key=lambda idx: new_pop[idx].fitness
+                if new_pop[idx].fitness is not None
                 else float("inf"),
             )
-            best_dec = global_algo.population[global_algo.best_idx]
+            best_dec = new_pop[global_algo.best_idx]
             if (best_dec.fitness or float("inf")) <= (champion.fitness or float("inf")):
                 global_algo.best_individual = best_dec.clone()
             else:
@@ -552,7 +615,11 @@ class TiledEvolution(EvolutionaryAlgorithm):
             np_size = global_algo.population_size
             seeded_pop: list[Individual] = [champion.clone()]
             for k in range(1, np_size):
+                if self.fes >= self.max_fes:
+                    seeded_pop.append(champion.clone())
+                    continue
                 member = self._stitch_population_member(k)
+                global_algo._init_strategy_genes(member)
                 if k >= np_size // 2:
                     member.mutate(
                         mutation_rate=0.06,
@@ -561,6 +628,7 @@ class TiledEvolution(EvolutionaryAlgorithm):
                         reorder_rate=0.02,
                     )
                 member.evaluate(self.evaluator)
+                global_algo._notify_evaluation(member)
                 seeded_pop.append(member)
 
             seeded_pop.sort(
@@ -570,39 +638,47 @@ class TiledEvolution(EvolutionaryAlgorithm):
             global_algo.best_individual = seeded_pop[0].clone()
 
         elif isinstance(global_algo, MultiObjectiveEvolution):
+            global_algo.max_fes = max(2, self.max_fes - self.fes)
             global_algo._initialize_stratified_population(seed_individual=champion)
 
         else:
             global_algo.best_individual = champion
 
         self._global_algo = global_algo
-        if (global_algo.best_individual.fitness or float("inf")) < (
-            self.best_individual.fitness or float("inf")
-        ):
-            self.best_individual = global_algo.best_individual.clone()
 
     def step(self) -> bool:
-        """Executa 1 passo evolucionário (nos blocos locais na Fase 1, ou no canvas inteiro na Fase 2)."""
-        # Verifica se chegou o momento de costurar os tiles e iniciar o refinamento global
+        """Executa 1 passo evolucionário respeitando estritamente `self.max_fes`."""
+        if self.fes >= self.max_fes:
+            return False
+
+        # Reavalia limite da Fase 1 caso max_fes tenha sido expandido (ex: botão Continuar na GUI)
+        if not self._in_global_phase and self.eff_global_ratio <= 0.0:
+            self.phase1_fes = self.max_fes
+
         if (
             not self._in_global_phase
             and self.eff_global_ratio > 0.0
-            and self.generation >= self.phase1_generations
+            and self.fes >= self.phase1_fes
         ):
             self._transition_to_global_phase()
+            if self.fes >= self.max_fes:
+                return False
 
         self.generation += 1
 
         # Fase 2: Refinamento Global no canvas completo
         if self._in_global_phase and self._global_algo is not None:
-            self._global_algo.max_generations = self.max_generations
-            self._global_algo.step()
-            cand_best = self._global_algo.best_individual
+            rem = self.max_fes - self.fes
+            if rem <= 0:
+                return False
             prev_loss = (
                 self.best_individual.fitness
                 if self.best_individual.fitness is not None
                 else float("inf")
             )
+            self._global_algo.max_fes = self._global_algo.fes + rem
+            self._global_algo.step()
+            cand_best = self._global_algo.best_individual
             cand_loss = (
                 cand_best.fitness if cand_best.fitness is not None else float("inf")
             )
@@ -613,14 +689,23 @@ class TiledEvolution(EvolutionaryAlgorithm):
             self.stagnant_steps += 1
             return False
 
-        # Fase 1: Evolução paralela por blocos (Tiling)
+        # Fase 1: Evolução round-robin nos blocos locais até atingir phase1_fes / max_fes
+        phase1_cap = min(self.max_fes, self.phase1_fes)
         any_tile_improved = False
-        for tile in self.tiles:
-            if self.eff_global_ratio <= 0.0:
-                tile.algo.max_generations = self.max_generations
+        n_tiles = len(self.tiles)
+
+        for offset in range(n_tiles):
+            rem = phase1_cap - self.fes
+            if rem <= 0:
+                break
+            t_idx = (self._tile_cursor + offset) % n_tiles
+            tile = self.tiles[t_idx]
+            tile.algo.max_fes = tile.algo.fes + rem
             if tile.algo.step():
                 any_tile_improved = True
                 self._tiles_dirty_for_backdrop = True
+
+        self._tile_cursor = (self._tile_cursor + 1) % max(1, n_tiles)
 
         if (
             self.eff_overlap > 0.0
@@ -667,57 +752,55 @@ def create_evolution_engine(
     evaluator: FitnessEvaluator,
 ) -> EvolutionaryAlgorithm:
     """Fábrica unificada que instancia qualquer combinação de algoritmo base
-    (`adaptive_es`, `genetic_algo`, `jde`, `de`, `moea`) com ou sem Tiling Espacial (`TiledEvolution`).
+    (`berg_1plus1`, `adaptive_es`, `genetic_algo`, `jde`, `de`, `moea`) com ou sem Tiling,
+    todos regidos pelo orçamento estrito `cfg.max_fes`.
     """
-
-    def _build_moea(
-        sub_eval: FitnessEvaluator,
-        sub_genes: int,
-        sub_max_gens: int,
-        init_str: float,
-    ) -> MultiObjectiveEvolution:
-        return MultiObjectiveEvolution(
-            evaluator=sub_eval,
-            population_size=cfg.mo_population_size,
-            complexity_metric=cfg.mo_complexity_metric,  # type: ignore[arg-type]
-            archive_limit=cfg.mo_archive_limit,
-            use_zlib=cfg.mo_use_zlib,
-            use_error_guidance=cfg.use_error_guidance,
-            medium_rate=cfg.medium_rate,
-            reorder_rate=cfg.reorder_rate,
-            self_adaptive_mutation=cfg.self_adaptive_mutation,
-            tau_mutation=cfg.tau_mutation,
-            f_init=cfg.de_f_init,
-            f_lower=cfg.de_f_lower,
-            f_upper=cfg.de_f_upper,
-            tau_f=cfg.de_tau_f,
-            tau_cr=cfg.de_tau_cr,
-            num_genes=sub_genes,
-            shape_types=cfg.shape_types,
-            max_generations=sub_max_gens,
-            initial_strength=init_str,
-            min_strength=cfg.min_strength,
-        )
+    budget_fes = max(1, int(cfg.max_fes))
 
     def _build_base(
         sub_eval: FitnessEvaluator,
         sub_genes: int,
-        sub_max_gens: int,
+        sub_max_fes: int,
         is_global_refinement: bool,
+        skip_init_eval: bool = False,
+        eval_observer: Callable[[Individual | None], None] | None = None,
     ) -> EvolutionaryAlgorithm:
-        # Na Fase 2 de refinamento global, inicia com força moderada para não destruir o mosaico costurado
         init_str = (
             min(cfg.initial_strength, max(cfg.min_strength * 2.0, 0.45))
             if is_global_refinement
             else cfg.initial_strength
         )
 
+        # Baseline (1+1) simples estilo Berg: AdaptiveHillClimber com todas as extensões desligadas
+        if cfg.algorithm == "berg_1plus1":
+            return AdaptiveHillClimber(
+                evaluator=sub_eval,
+                num_genes=sub_genes,
+                lambda_offspring=1,
+                medium_rate=cfg.medium_rate,
+                reorder_rate=cfg.reorder_rate,
+                progressive_unlock=False,
+                use_error_guidance=False,
+                guided_respawn_rate=0.0,
+                self_adaptive_mutation=False,
+                constant_strength=True,
+                shape_types=cfg.shape_types,
+                max_fes=sub_max_fes,
+                initial_strength=cfg.berg_strength,
+                min_strength=cfg.berg_strength,
+                skip_init_eval=skip_init_eval,
+                eval_observer=eval_observer,
+            )
+
         if cfg.algorithm == "moea":
-            # Se estiver na Fase 1 local de Tiling, usa jDE rápido como warm-start antes da Fase 2 Pareto global
-            if not is_global_refinement and cfg.tiling_mode.lower() != "off" and cfg.tile_grid > 1:
+            if (
+                not is_global_refinement
+                and cfg.tiling_mode.lower() != "off"
+                and cfg.tile_grid > 1
+            ):
                 return DifferentialEvolution(
                     evaluator=sub_eval,
-                    population_size=max(10, cfg.de_population_size // 2),
+                    population_size=max(8, cfg.de_population_size // 2),
                     self_adaptive=True,
                     strategy="current-to-best/1",
                     crossover_scope="bin",
@@ -730,11 +813,36 @@ def create_evolution_engine(
                     reorder_rate=cfg.reorder_rate,
                     num_genes=sub_genes,
                     shape_types=cfg.shape_types,
-                    max_generations=sub_max_gens,
+                    max_fes=sub_max_fes,
                     initial_strength=init_str,
                     min_strength=cfg.min_strength,
+                    skip_init_eval=skip_init_eval,
+                    eval_observer=eval_observer,
                 )
-            return _build_moea(sub_eval, sub_genes, sub_max_gens, init_str)
+            return MultiObjectiveEvolution(
+                evaluator=sub_eval,
+                population_size=cfg.mo_population_size,
+                complexity_metric=cfg.mo_complexity_metric,  # type: ignore[arg-type]
+                archive_limit=cfg.mo_archive_limit,
+                use_zlib=cfg.mo_use_zlib,
+                use_error_guidance=cfg.use_error_guidance,
+                medium_rate=cfg.medium_rate,
+                reorder_rate=cfg.reorder_rate,
+                self_adaptive_mutation=cfg.self_adaptive_mutation,
+                tau_mutation=cfg.tau_mutation,
+                f_init=cfg.de_f_init,
+                f_lower=cfg.de_f_lower,
+                f_upper=cfg.de_f_upper,
+                tau_f=cfg.de_tau_f,
+                tau_cr=cfg.de_tau_cr,
+                num_genes=sub_genes,
+                shape_types=cfg.shape_types,
+                max_fes=sub_max_fes,
+                initial_strength=init_str,
+                min_strength=cfg.min_strength,
+                skip_init_eval=skip_init_eval,
+                eval_observer=eval_observer,
+            )
 
         if cfg.algorithm == "adaptive_es":
             return AdaptiveHillClimber(
@@ -752,10 +860,13 @@ def create_evolution_engine(
                 ),
                 self_adaptive_mutation=cfg.self_adaptive_mutation,
                 tau_mutation=cfg.tau_mutation,
+                constant_strength=False,
                 shape_types=cfg.shape_types,
-                max_generations=sub_max_gens,
+                max_fes=sub_max_fes,
                 initial_strength=init_str,
                 min_strength=cfg.min_strength,
+                skip_init_eval=skip_init_eval,
+                eval_observer=eval_observer,
             )
 
         if cfg.algorithm in ("jde", "de"):
@@ -777,9 +888,11 @@ def create_evolution_engine(
                 reorder_rate=cfg.reorder_rate,
                 num_genes=sub_genes,
                 shape_types=cfg.shape_types,
-                max_generations=sub_max_gens,
+                max_fes=sub_max_fes,
                 initial_strength=init_str,
                 min_strength=cfg.min_strength,
+                skip_init_eval=skip_init_eval,
+                eval_observer=eval_observer,
             )
 
         return GeneticAlgorithm(
@@ -796,19 +909,20 @@ def create_evolution_engine(
             tau_mutation=cfg.tau_mutation,
             num_genes=sub_genes,
             shape_types=cfg.shape_types,
-            max_generations=sub_max_gens,
+            max_fes=sub_max_fes,
             initial_strength=init_str,
             min_strength=cfg.min_strength,
+            skip_init_eval=skip_init_eval,
+            eval_observer=eval_observer,
         )
 
     t_mode = cfg.tiling_mode.lower()
-    if t_mode == "off" or cfg.tile_grid <= 1:
-        return _build_base(evaluator, cfg.num_genes, cfg.generations, False)
+    if t_mode == "off" or cfg.tile_grid <= 1 or cfg.algorithm == "berg_1plus1":
+        return _build_base(evaluator, cfg.num_genes, budget_fes, False, False, None)
 
     eff_t_mode = t_mode
     eff_g_ratio = cfg.tile_global_ratio
     if cfg.algorithm == "moea":
-        # No modo multiobjetivo com Tiling, garante Fase 2 global para construir a Fronteira de Pareto completa
         if eff_t_mode == "overlap_only":
             eff_t_mode = "overlap_and_global"
         elif eff_t_mode == "naive":
@@ -824,7 +938,7 @@ def create_evolution_engine(
         global_refine_ratio=eff_g_ratio,
         num_genes=cfg.num_genes,
         shape_types=cfg.shape_types,
-        max_generations=cfg.generations,
+        max_fes=budget_fes,
         initial_strength=cfg.initial_strength,
         min_strength=cfg.min_strength,
     )

@@ -39,31 +39,36 @@ pip install -r requirements.txt
 python main.py
 ```
 
-### 2. Rodar Experimentos pelo Terminal (Modo CLI)
+### 2. Rodar Experimentos pelo Terminal (Modo CLI — Limitado por FES e Reprodutível por Seed)
 ```bash
-# Estratégia Adaptativa (1+lambda) por 10.000 gerações
-python main.py --cli --image data/input/sua_imagem.png --algo adaptive_es --generations 10000
+# Baseline (1+1) simples estilo Berg vs. Nosso Adaptive (1+lambda) com mesmo FES e Seed
+python main.py --cli --algo berg_1plus1 --fes 100000 --seed 42
+python main.py --cli --algo adaptive_es --fes 100000 --seed 42
 
 # Algoritmo Genético com Crossover BLX-alpha vs Espacial 2D
-python main.py --cli --image data/input/sua_imagem.png --algo genetic_algo --crossover blend --generations 1000
-python main.py --cli --image data/input/sua_imagem.png --algo genetic_algo --crossover spatial --generations 1000
+python main.py --cli --algo genetic_algo --crossover blend --fes 30000 --seed 42
+python main.py --cli --algo genetic_algo --crossover spatial --fes 30000 --seed 42
 
 # jDE Auto-Adaptativo vs DE Clássico no Genoma Multiforma
-python main.py --cli --image data/input/sua_imagem.png --algo jde --de-strategy current-to-best/1 --generations 1000
-python main.py --cli --image data/input/sua_imagem.png --algo de --de-strategy rand/1 --de-f 0.5 --de-cr 0.9 --generations 1000
+python main.py --cli --algo jde --de-strategy current-to-best/1 --fes 100000 --seed 42
+python main.py --cli --algo de --de-strategy rand/1 --de-f 0.5 --de-cr 0.9 --fes 100000 --seed 42
 
 # Tiling Espacial (Costura de Zamuda): Sobreposição, Fase Inicial + Global ou Híbrido
-python main.py --cli --algo jde --tiling overlap_and_global --tile-grid 2 --tile-overlap 0.20 --tile-global-ratio 0.30 --generations 2000
-python main.py --cli --algo jde --tiling overlap_only --tile-grid 2 --tile-overlap 0.20 --generations 2000
-python main.py --cli --algo jde --tiling initial_then_global --tile-grid 2 --tile-global-ratio 0.30 --generations 2000
+python main.py --cli --algo jde --tiling overlap_and_global --tile-grid 2 --fes 100000 --seed 42
+python main.py --cli --algo jde --tiling overlap_only --tile-grid 2 --fes 100000 --seed 42
+python main.py --cli --algo jde --tiling initial_then_global --tile-grid 2 --fes 100000 --seed 42
 
 # Multiobjetivo (Qualidade x Bytes .evg ou Nº Formas) comparado com JPEG e WebP no mesmo tamanho
-python main.py --cli --algo moea --mo-metric bytes --generations 2000
-python main.py --cli --algo moea --mo-metric shapes --generations 2000
+python main.py --cli --algo moea --mo-metric bytes --fes 100000 --seed 42
 
 # Fitness Perceptual/Estrutural SSIM + CIELAB com Auto-Adaptação de Taxas (estilo jDE)
-python main.py --cli --algo adaptive_es --fitness ssim_lab --adaptive-mut true --generations 5000
-python main.py --cli --algo genetic_algo --fitness ssim --adaptive-mut true --generations 2000
+python main.py --cli --algo adaptive_es --fitness ssim_lab --adaptive-mut true --fes 100000 --seed 42
+```
+
+### 3. Executar Bateria Científica em Lote (`algoritmo × imagem × seed` com Checkpoints em CSV)
+Roda 100% *headless* (pronto para servidores Linux / Google Colab, sem depender de `tkinter`), padronizando todas as imagens de `data/input/` na mesma resolução (`180x180`) e gravando `RN%`, `SSIM`, `PSNR` e `tempo` por checkpoint exato de FES:
+```bash
+python run_experiments.py --algos berg_1plus1 adaptive_es genetic_algo jde jde_tiled --seeds 0 1 2 3 4 --max-fes 1e5 --checkpoints 1e3 3e3 1e4 3e4 1e5
 ```
 
 Os resultados (imagem HD vetorial `3x`, painel comparativo lado a lado, curva de convergência com a linha de meta de `91.54%` e `metrics_result.txt`) são salvos automaticamente em `data/output/`.

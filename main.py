@@ -21,6 +21,8 @@ from src.utils.config import (
     ProjectConfig,
     create_demo_target_image,
     load_and_prepare_image,
+    parse_fixed_size,
+    set_global_seed,
 )
 from src.utils.pareto_plots import export_pareto_suite
 from src.utils.visualizer import (
@@ -28,6 +30,10 @@ from src.utils.visualizer import (
     save_convergence_plot,
     save_metrics_report,
 )
+
+
+def _parse_fes_int(raw: str) -> int:
+    return max(1, int(float(raw)))
 
 
 def parse_args() -> argparse.Namespace:
@@ -43,25 +49,45 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cli",
         action="store_true",
-        help="Executa direto no terminal (sem interface gráfica), ideal para experimentos em lote.",
+        help="Executa direto no terminal (headless, sem Tkinter), ideal para servidores e Colab.",
     )
     parser.add_argument(
         "--image",
         type=str,
         default=None,
-        help="Caminho da imagem-alvo (modo --cli). Se omitido, usa a imagem demo.",
+        help="Caminho da imagem-alvo (modo --cli). Se omitido, usa a primeira de data/input/ ou a demo.",
     )
     parser.add_argument(
         "--algo",
-        choices=["adaptive_es", "genetic_algo", "jde", "de", "moea"],
+        choices=["berg_1plus1", "adaptive_es", "genetic_algo", "jde", "de", "moea"],
         default=None,
-        help="Sobrescreve o algoritmo (adaptive_es, genetic_algo, jde, de ou moea multiobjetivo).",
+        help="Algoritmo evolucionário (berg_1plus1 = baseline (1+1) simples estilo Berg).",
+    )
+    parser.add_argument(
+        "--fes",
+        "--max-fes",
+        dest="fes",
+        type=_parse_fes_int,
+        default=None,
+        help="Orçamento estrito de Avaliações de Função (FES), ex: 100000 ou 1e5.",
     )
     parser.add_argument(
         "--generations",
+        type=_parse_fes_int,
+        default=None,
+        help="Alias legado para orçamento de avaliações caso --fes não seja informado.",
+    )
+    parser.add_argument(
+        "--seed",
         type=int,
         default=None,
-        help="Sobrescreve o número de gerações.",
+        help="Semente inteira para reprodutibilidade exata em random e numpy.",
+    )
+    parser.add_argument(
+        "--resolution",
+        type=str,
+        default=None,
+        help="Resolução fixa padronizada 'WxH' (ex: '180x180' ou 'auto').",
     )
     parser.add_argument(
         "--genes",
@@ -130,7 +156,7 @@ def parse_args() -> argparse.Namespace:
         "--tile-global-ratio",
         type=float,
         default=None,
-        help="Fração final das gerações dedicada ao refinamento global (ex: 0.30 = 30%%).",
+        help="Fração final do orçamento de FES dedicada ao refinamento global (ex: 0.30 = 30%%).",
     )
     parser.add_argument(
         "--mo-metric",
@@ -148,11 +174,22 @@ def parse_args() -> argparse.Namespace:
 
 
 def run_cli(cfg: ProjectConfig, image_path: str | None) -> None:
+    set_global_seed(cfg.seed)
+
     if image_path is not None:
-        target_pil = load_and_prepare_image(image_path, max_dimension=cfg.max_dimension)
+        target_pil = load_and_prepare_image(
+            image_path,
+            max_dimension=cfg.max_dimension,
+            fixed_size=cfg.fixed_size,
+        )
         print(f"[EvoArt] Imagem carregada: {image_path} -> {target_pil.size}")
     else:
-        target_pil = create_demo_target_image(cfg.max_dimension)
+        demo_dim = (
+            cfg.fixed_size[0] if cfg.fixed_size is not None else cfg.max_dimension
+        )
+        target_pil = create_demo_target_image(demo_dim)
+        if cfg.fixed_size is not None and target_pil.size != cfg.fixed_size:
+            target_pil = target_pil.resize(cfg.fixed_size)
         print(f"[EvoArt] Usando imagem artística de demonstração ({target_pil.size}).")
 
     evaluator = FitnessEvaluator(
@@ -164,20 +201,30 @@ def run_cli(cfg: ProjectConfig, image_path: str | None) -> None:
 
     algo = create_evolution_engine(cfg, evaluator)
 
-    log_every = max(1, cfg.generations // 20)
+    log_every_fes = max(1, cfg.max_fes // 20)
+    last_printed_fes = [0]
+
     tile_banner = (
         f" | Tiling: '{cfg.tiling_mode}' ({cfg.tile_grid}x{cfg.tile_grid})"
-        if cfg.tiling_mode != "off" and cfg.tile_grid > 1
+        if cfg.tiling_mode != "off" and cfg.tile_grid > 1 and cfg.algorithm != "berg_1plus1"
         else ""
     )
+    seed_banner = f" | Seed: {cfg.seed}" if cfg.seed is not None else ""
     print(
         f"[EvoArt] Iniciando '{cfg.algorithm}'{tile_banner} | Fitness: '{cfg.fitness_mode}' | "
-        f"Formas: {cfg.num_genes} ({', '.join(cfg.shape_types)}) | Gerações: {cfg.generations}"
+        f"Formas: {cfg.num_genes} ({', '.join(cfg.shape_types)}) | "
+        f"Orçamento: {cfg.max_fes} FES{seed_banner}"
     )
 
     def _progress_hook(engine, _improved: bool) -> bool:
-        if engine.generation % log_every == 0 or engine.generation == cfg.generations:
+        if (
+            engine.fes - last_printed_fes[0] >= log_every_fes
+            or engine.fes >= cfg.max_fes
+        ):
+            last_printed_fes[0] = engine.fes
             last = engine.history[-1]
+            if last.fes != engine.fes:
+                last = engine.record_metrics()
             flag = " [META BATIDA!]" if last.relative_fitness >= cfg.paper_baseline_pct else ""
             de_info = ""
             if isinstance(engine, DifferentialEvolution) or (
@@ -189,7 +236,11 @@ def run_cli(cfg: ProjectConfig, image_path: str | None) -> None:
                     f" | pm={engine.mean_mutation_rate:.3f} "
                     f"σ={engine.current_strength:.2f}"
                 )
-            elif isinstance(engine, AdaptiveHillClimber) and engine.self_adaptive_mutation:
+            elif (
+                isinstance(engine, AdaptiveHillClimber)
+                and engine.self_adaptive_mutation
+                and not engine.constant_strength
+            ):
                 de_info = (
                     f" | σ={engine.current_strength:.2f} "
                     f"pmed={engine.active_medium_rate:.2f}"
@@ -206,15 +257,15 @@ def run_cli(cfg: ProjectConfig, image_path: str | None) -> None:
                 else ""
             )
             print(
-                f"  Ger {last.generation:6d}/{cfg.generations} | "
-                f"Sim: {last.relative_fitness:6.2f}% | "
+                f"  FES {last.fes:7d}/{cfg.max_fes} (Ger {last.generation:5d}) | "
+                f"RN: {last.relative_fitness:6.2f}% | "
                 f"PSNR: {last.psnr_db:5.2f} dB | "
                 f"SSIM: {last.ssim:6.4f}{de_info}{phase_info}{mo_info} | "
                 f"Tempo: {last.elapsed_sec:5.1f}s{flag}"
             )
         return True
 
-    algo.run(generations=cfg.generations, log_interval=log_every, on_step=_progress_hook)
+    algo.run(max_fes=cfg.max_fes, log_interval=log_every_fes, on_step=_progress_hook)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = Path("data/output") / f"cli_{cfg.algorithm}_{stamp}"
@@ -244,6 +295,8 @@ def run_cli(cfg: ProjectConfig, image_path: str | None) -> None:
         baseline_pct=cfg.paper_baseline_pct,
     )
     final_stats = algo.history[-1]
+    if final_stats.fes != algo.fes:
+        final_stats = algo.record_metrics()
     save_metrics_report(final_stats, cfg, out_dir / "metrics_result.txt", algo=algo)
 
     moea_inst = unwrap_moea(algo)
@@ -253,10 +306,11 @@ def run_cli(cfg: ProjectConfig, image_path: str | None) -> None:
         )
         print(f"         {moea_inst.pareto_summary_text}")
 
-    print(f"\n[EvoArt] Concluído! Resultados salvos em: {out_dir}")
+    print(f"\n[EvoArt] Concluído ({algo.fes} FES)! Resultados salvos em: {out_dir}")
     print(
-        f"         Relative Fitness Final: {final_stats.relative_fitness:.2f}% | "
-        f"Arquivo Vetorial .evg: {len(evg_blob)} bytes ({algo.best_individual.num_active_genes} formas)"
+        f"         Relative Fitness Final (RN%): {final_stats.relative_fitness:.2f}% | "
+        f"SSIM: {final_stats.ssim:.4f} | PSNR: {final_stats.psnr_db:.2f} dB | "
+        f"Vetor .evg: {len(evg_blob)} bytes"
     )
 
 
@@ -270,8 +324,16 @@ def main() -> None:
             cfg.de_self_adaptive = True
         elif args.algo == "de":
             cfg.de_self_adaptive = False
-    if args.generations is not None:
+    if args.fes is not None:
+        cfg.max_fes = args.fes
+        cfg.generations = args.fes
+    elif args.generations is not None:
+        cfg.max_fes = args.generations
         cfg.generations = args.generations
+    if args.seed is not None:
+        cfg.seed = args.seed
+    if args.resolution is not None:
+        cfg.fixed_size = parse_fixed_size(args.resolution)
     if args.genes is not None:
         cfg.num_genes = args.genes
     if args.fitness is not None:

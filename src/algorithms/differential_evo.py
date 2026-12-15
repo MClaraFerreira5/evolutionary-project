@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import random
-from typing import Literal, Sequence
+from typing import Callable, Literal, Sequence
 import numpy as np
 
 from src.algorithms.base import EvolutionaryAlgorithm
@@ -29,14 +29,7 @@ def _sample_distinct(pop_size: int, exclude: int, count: int) -> list[int]:
 class DifferentialEvolution(EvolutionaryAlgorithm):
     """Evolução Diferencial (DE — Storn & Price, 1997) e Evolução Diferencial
     Auto-Adaptativa (jDE — Brest et al., 2006) operando sobre o Genoma Multiforma
-    contínuo homólogo (`Triangle`, `Circle`, `Rectangle`, `Line`).
-
-    Quando `self_adaptive=True` (modo **jDE**), cada indivíduo `i` carrega seus
-    próprios parâmetros de controle `(F_i, CR_i)` que co-evoluem automaticamente:
-        F'_i  = F_lower + rand1 * F_upper,  se rand2 < tau_f,  senão F_i
-        CR'_i = rand3,                      se rand4 < tau_cr, senão CR_i
-    Quando `self_adaptive=False` (modo **DE clássico**), `F` e `CR` permanecem fixos
-    em `(f_init, cr_init)` durante toda a evolução, permitindo comparação direta.
+    contínuo homólogo (`Triangle`, `Circle`, `Rectangle`, `Line`), com limite estrito de FES.
     """
 
     def __init__(
@@ -55,9 +48,12 @@ class DifferentialEvolution(EvolutionaryAlgorithm):
         reorder_rate: float = 0.02,
         num_genes: int = 150,
         shape_types: Sequence[str] = ("triangle", "circle", "rectangle"),
-        max_generations: int = 10000,
+        max_fes: int | None = None,
+        max_generations: int = 100000,
         initial_strength: float = 1.0,
         min_strength: float = 0.10,
+        skip_init_eval: bool = False,
+        eval_observer: Callable[[Individual | None], None] | None = None,
     ) -> None:
         if strategy not in VALID_DE_STRATEGIES:
             raise ValueError(
@@ -72,12 +68,14 @@ class DifferentialEvolution(EvolutionaryAlgorithm):
             evaluator=evaluator,
             num_genes=num_genes,
             shape_types=shape_types,
+            max_fes=max_fes,
             max_generations=max_generations,
             initial_strength=initial_strength,
             min_strength=min_strength,
+            init_random_best=False,
+            eval_observer=eval_observer,
         )
 
-        # DE/rand/1 exige ao menos 4 indivíduos distintos (alvo i + r1, r2, r3)
         self.population_size = max(4, int(population_size))
         self.self_adaptive = bool(self_adaptive)
         self.strategy: DEStrategy = strategy
@@ -97,59 +95,55 @@ class DifferentialEvolution(EvolutionaryAlgorithm):
             shape_types=self.shape_types,
         )
 
-        # Vetores contínuos (NP, num_genes, 17), fenótipos avaliados e parâmetros (F_i, CR_i)
         self.vectors: list[np.ndarray] = []
         self.population: list[Individual] = []
         self.f_values: list[float] = [self.f_init for _ in range(self.population_size)]
         self.cr_values: list[float] = [
             self.cr_init for _ in range(self.population_size)
         ]
+        self.best_idx: int = 0
 
-        # Sincroniza o primeiro indivíduo herdado da classe base com o codec vetorial
-        vec0 = self.codec.encode_individual(self.best_individual, randomize_latent=True)
-        ind0 = self.codec.decode_individual(vec0)
-        ind0.evaluate(self.evaluator)
-        self.vectors.append(vec0)
-        self.population.append(ind0)
+        if not skip_init_eval:
+            init_count = max(4, min(self.population_size, self.max_fes))
+            self.population_size = init_count
+            self.f_values = [self.f_init for _ in range(self.population_size)]
+            self.cr_values = [self.cr_init for _ in range(self.population_size)]
 
-        for _ in range(self.population_size - 1):
-            seed_ind = Individual.create_random(
-                num_genes=self.num_genes,
-                width=self.evaluator.width,
-                height=self.evaluator.height,
-                shape_types=self.shape_types,
+            for _ in range(self.population_size):
+                seed_ind = Individual.create_random(
+                    num_genes=self.num_genes,
+                    width=self.evaluator.width,
+                    height=self.evaluator.height,
+                    shape_types=self.shape_types,
+                )
+                vec = self.codec.encode_individual(seed_ind, randomize_latent=True)
+                ind = self.codec.decode_individual(vec)
+                ind.evaluate(self.evaluator)
+                self._notify_evaluation(ind)
+                self.vectors.append(vec)
+                self.population.append(ind)
+
+            self.best_idx = min(
+                range(self.population_size),
+                key=lambda idx: self.population[idx].fitness
+                if self.population[idx].fitness is not None
+                else float("inf"),
             )
-            vec = self.codec.encode_individual(seed_ind, randomize_latent=True)
-            ind = self.codec.decode_individual(vec)
-            ind.evaluate(self.evaluator)
-            self.vectors.append(vec)
-            self.population.append(ind)
-
-        self.best_idx: int = min(
-            range(self.population_size),
-            key=lambda idx: self.population[idx].fitness
-            if self.population[idx].fitness is not None
-            else float("inf"),
-        )
-        self.best_individual = self.population[self.best_idx].clone()
+            self.best_individual = self.population[self.best_idx].clone()
 
     @property
     def mean_f(self) -> float:
-        """Média atual do fator de escala F na população (auto-adaptado no jDE)."""
         return sum(self.f_values) / max(1, len(self.f_values))
 
     @property
     def mean_cr(self) -> float:
-        """Média atual da taxa de crossover CR na população (auto-adaptada no jDE)."""
         return sum(self.cr_values) / max(1, len(self.cr_values))
 
     @property
     def current_strength(self) -> float:
-        """Reporta o fator diferencial médio F no histórico de métricas (`GenerationStats`)."""
         return self.mean_f
 
     def _mutate_donor(self, target_idx: int, f_scale: float, best_vec: np.ndarray) -> np.ndarray:
-        """Gera o vetor doador `v_i` conforme a estratégia de mutação diferencial escolhida."""
         if self.strategy == "rand/1":
             r1, r2, r3 = _sample_distinct(self.population_size, target_idx, 3)
             donor = self.vectors[r1] + f_scale * (self.vectors[r2] - self.vectors[r3])
@@ -173,13 +167,12 @@ class DifferentialEvolution(EvolutionaryAlgorithm):
         donor_vec: np.ndarray,
         cr_rate: float,
     ) -> np.ndarray:
-        """Aplica crossover binomial (por componente escalar ou por bloco de gene/forma)."""
         if self.crossover_scope == "gene":
             row_mask = np.random.random((self.num_genes, 1)) < cr_rate
             g_rand = random.randrange(self.num_genes)
             row_mask[g_rand, 0] = True
             trial_vec = np.where(row_mask, donor_vec, target_vec)
-        else:  # "bin" clássico em todas as dimensões N * 17
+        else:
             mask = np.random.random(donor_vec.shape) < cr_rate
             j_rand = random.randrange(donor_vec.size)
             r_idx, c_idx = divmod(j_rand, GENES_PER_SHAPE)
@@ -198,7 +191,10 @@ class DifferentialEvolution(EvolutionaryAlgorithm):
         return trial_vec
 
     def step(self) -> bool:
-        """Executa 1 geração síncrona completa do jDE / DE."""
+        """Executa 1 geração síncrona do jDE / DE respeitando estritamente `self.max_fes`."""
+        if self.fes >= self.max_fes or not self.population:
+            return False
+
         self.generation += 1
 
         best_vec = self.vectors[self.best_idx]
@@ -214,7 +210,13 @@ class DifferentialEvolution(EvolutionaryAlgorithm):
         next_cr: list[float] = []
 
         for i in range(self.population_size):
-            # 1. Auto-adaptação jDE (Brest et al., 2006) ou parâmetros fixos (DE clássico)
+            if self.fes >= self.max_fes:
+                next_vectors.append(self.vectors[i])
+                next_pop.append(self.population[i])
+                next_f.append(self.f_values[i])
+                next_cr.append(self.cr_values[i])
+                continue
+
             if self.self_adaptive:
                 f_trial = (
                     self.f_lower + random.random() * self.f_upper
@@ -230,19 +232,15 @@ class DifferentialEvolution(EvolutionaryAlgorithm):
                 f_trial = self.f_values[i]
                 cr_trial = self.cr_values[i]
 
-            # 2. Mutação Diferencial + Reparo de Fronteiras
             donor_vec = self._mutate_donor(i, f_trial, best_vec)
-
-            # 3. Crossover Binomial
             trial_vec = self._crossover_binomial(self.vectors[i], donor_vec, cr_trial)
 
-            # 4. Decodificação Multiforma e Seleção Gulosa 1-para-1 (u_i vs x_i)
             trial_ind = self.codec.decode_individual(trial_vec)
             trial_loss = trial_ind.evaluate(self.evaluator)
 
             target_loss = self.population[i].fitness
             if target_loss is None:
-                target_loss = self.population[i].evaluate(self.evaluator)
+                target_loss = float("inf")
 
             if trial_loss <= target_loss:
                 next_vectors.append(trial_vec)
@@ -255,6 +253,8 @@ class DifferentialEvolution(EvolutionaryAlgorithm):
                 next_f.append(self.f_values[i])
                 next_cr.append(self.cr_values[i])
 
+            self._notify_evaluation(trial_ind)
+
         self.vectors = next_vectors
         self.population = next_pop
         self.f_values = next_f
@@ -266,13 +266,13 @@ class DifferentialEvolution(EvolutionaryAlgorithm):
             if self.population[idx].fitness is not None
             else float("inf"),
         )
-        gen_best = self.population[self.best_idx]
-        gen_best_loss = (
-            gen_best.fitness if gen_best.fitness is not None else float("inf")
+        new_best_loss = (
+            self.best_individual.fitness
+            if self.best_individual.fitness is not None
+            else float("inf")
         )
 
-        if gen_best_loss < prev_best_loss:
-            self.best_individual = gen_best.clone()
+        if new_best_loss < prev_best_loss:
             self.stagnant_steps = 0
             return True
 

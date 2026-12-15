@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import random
-from typing import Sequence
+from typing import Callable, Sequence
 import numpy as np
 
 from src.algorithms.base import EvolutionaryAlgorithm
@@ -11,7 +11,11 @@ from src.engine.fitness import FitnessEvaluator
 
 
 class AdaptiveHillClimber(EvolutionaryAlgorithm):
-    """Estratégia Evolucionária (1 + lambda) Adaptativa projetada para alta convergência.
+    """Estratégia Evolucionária (1 + lambda) Adaptativa e Baseline (1 + 1) estilo Berg.
+
+    Quando `progressive_unlock=False`, `use_error_guidance=False`,
+    `self_adaptive_mutation=False` e `constant_strength=True` (`lambda_offspring=1`),
+    opera exatamente como o Hill Climber (1+1) cego clássico estilo Berg / EvoLisa.
     """
 
     def __init__(
@@ -26,18 +30,25 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
         guided_respawn_rate: float = 0.08,
         self_adaptive_mutation: bool = True,
         tau_mutation: float = 0.12,
+        constant_strength: bool = False,
         shape_types: Sequence[str] = ("triangle", "circle", "rectangle"),
-        max_generations: int = 10000,
+        max_fes: int | None = None,
+        max_generations: int = 100000,
         initial_strength: float = 1.0,
         min_strength: float = 0.10,
+        skip_init_eval: bool = False,
+        eval_observer: Callable[[Individual | None], None] | None = None,
     ) -> None:
         super().__init__(
             evaluator=evaluator,
             num_genes=num_genes,
             shape_types=shape_types,
+            max_fes=max_fes,
             max_generations=max_generations,
             initial_strength=initial_strength,
             min_strength=min_strength,
+            init_random_best=False,
+            eval_observer=eval_observer,
         )
         self.lambda_offspring = max(1, int(lambda_offspring))
         self.medium_rate = float(medium_rate)
@@ -47,23 +58,36 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
         self.guided_respawn_rate = float(guided_respawn_rate)
         self.self_adaptive_mutation = bool(self_adaptive_mutation)
         self.tau_mutation = float(tau_mutation)
-
-        self.best_individual.mut_strength = self.initial_strength
-        self.best_individual.med_rate = self.medium_rate
-        self.best_individual.reorder_prob = self.reorder_rate
-        self.best_individual.respawn_prob = self.guided_respawn_rate
+        self.constant_strength = bool(constant_strength)
 
         self._cached_best_render: np.ndarray | None = None
 
-        if self.progressive_unlock and self.num_genes > 15:
-            initial_unlocked = max(12, int(self.num_genes * 0.15))
-            for idx, gene in enumerate(self.best_individual.genes):
-                gene.active = idx < initial_unlocked
-            self.best_individual.evaluate(self.evaluator, force=True)
+        if not skip_init_eval:
+            init_ind = Individual.create_random(
+                num_genes=self.num_genes,
+                width=self.evaluator.width,
+                height=self.evaluator.height,
+                shape_types=self.shape_types,
+            )
+            init_ind.mut_strength = self.initial_strength
+            init_ind.med_rate = self.medium_rate
+            init_ind.reorder_prob = self.reorder_rate
+            init_ind.respawn_prob = self.guided_respawn_rate
 
-        self._refresh_best_cache()
+            if self.progressive_unlock and self.num_genes > 15:
+                initial_unlocked = max(12, int(self.num_genes * 0.15))
+                for idx, gene in enumerate(init_ind.genes):
+                    gene.active = idx < initial_unlocked
+
+            init_ind.evaluate(self.evaluator)
+            self.best_individual = init_ind
+            self._notify_evaluation(init_ind)
+            self._refresh_best_cache()
 
     def _refresh_best_cache(self) -> None:
+        if not self.use_error_guidance or not self.best_individual.genes:
+            self._cached_best_render = None
+            return
         self._cached_best_render = self.best_individual.render(
             self.evaluator.width,
             self.evaluator.height,
@@ -74,8 +98,8 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
     def _unlocked_limit(self) -> int:
         if not self.progressive_unlock:
             return self.num_genes
-        # Desbloqueia 100% dos genes até atingir 50% do total de gerações
-        unlock_progress = min(1.0, self.generation / max(1.0, 0.50 * self.max_generations))
+        # Desbloqueia 100% dos genes ao atingir 50% do orçamento total de FES
+        unlock_progress = min(1.0, self.fes / max(1.0, 0.50 * self.max_fes))
         min_genes = min(self.num_genes, max(12, int(self.num_genes * 0.15)))
         return min(
             self.num_genes,
@@ -85,9 +109,10 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
     def _create_error_guided_gene(self, strength: float) -> Gene:
         """Cria um novo gene focado em um ponto de alto erro residual na tela."""
         w, h = self.evaluator.width, self.evaluator.height
+        if self._cached_best_render is None:
+            self._refresh_best_cache()
         assert self._cached_best_render is not None
 
-        # Mapa de erro por pixel ponderado pelas bordas
         diff = np.mean(np.abs(self._cached_best_render - self.evaluator.target_rgb), axis=2)
         prob = (diff * self.evaluator.weight_map).ravel().astype(np.float64)
         total = float(np.sum(prob))
@@ -110,7 +135,6 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
         gene.color = color
         gene.active = True
 
-        # Ajusta escala da nova forma proporcional ao estágio da evolução (grande no início, fina no fim)
         spread_x = max(3, int(w * (0.04 + 0.22 * strength)))
         spread_y = max(3, int(h * (0.04 + 0.22 * strength)))
 
@@ -141,19 +165,21 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
 
     @property
     def current_strength(self) -> float:
-        if self.self_adaptive_mutation and hasattr(self, "best_individual"):
+        if self.constant_strength:
+            return self.initial_strength
+        if self.self_adaptive_mutation and hasattr(self, "best_individual") and self.best_individual.genes:
             return self.best_individual.mut_strength
         return super().current_strength
 
     @property
     def active_medium_rate(self) -> float:
-        if self.self_adaptive_mutation:
+        if self.self_adaptive_mutation and self.best_individual.genes:
             return self.best_individual.med_rate
         return self.medium_rate
 
     @property
     def active_respawn_rate(self) -> float:
-        if self.self_adaptive_mutation:
+        if self.self_adaptive_mutation and self.best_individual.genes:
             return self.best_individual.respawn_prob
         return self.guided_respawn_rate
 
@@ -161,7 +187,12 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
         candidate = self.best_individual.clone()
         candidate.fitness = None
 
-        if self.self_adaptive_mutation:
+        if self.constant_strength:
+            eff_strength = self.initial_strength
+            eff_med = self.medium_rate
+            eff_reorder = self.reorder_rate
+            eff_respawn = 0.0
+        elif self.self_adaptive_mutation:
             candidate.adapt_mutation_params(
                 tau=self.tau_mutation,
                 min_strength=self.min_strength,
@@ -177,7 +208,6 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
             eff_reorder = self.reorder_rate
             eff_respawn = self.guided_respawn_rate
 
-        # Ativa novo gene recém-desbloqueado, se houver
         idx = random.randint(0, unlocked - 1)
 
         if self.use_error_guidance and (
@@ -186,16 +216,20 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
         ):
             candidate.genes[idx] = self._create_error_guided_gene(eff_strength)
         else:
-            candidate.genes[idx].active = True
+            if not self.constant_strength:
+                candidate.genes[idx].active = True
             candidate.genes[idx].mutate(strength=eff_strength, medium_rate=eff_med)
-            # Pequena chance de mutar um segundo gene em conjunto quando a força é alta
-            if eff_strength > 0.5 and unlocked > 2 and random.random() < 0.25:
+            if (
+                not self.constant_strength
+                and eff_strength > 0.5
+                and unlocked > 2
+                and random.random() < 0.25
+            ):
                 idx2 = random.randint(0, unlocked - 1)
                 candidate.genes[idx2].mutate(
                     strength=eff_strength, medium_rate=eff_med
                 )
 
-        # Troca ocasional de ordem entre camadas desbloqueadas
         if unlocked >= 2 and random.random() < eff_reorder:
             i, j = random.sample(range(unlocked), 2)
             candidate.genes[i], candidate.genes[j] = (
@@ -206,15 +240,29 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
         return candidate
 
     def step(self) -> bool:
-        """Gera `lambda_offspring` candidatos mutados e aceita caso supere (ou empate) o melhor atual."""
+        """Gera até `lambda_offspring` candidatos respeitando `max_fes` e aceita se `<= current_loss`."""
+        if self.fes >= self.max_fes:
+            return False
+
         self.generation += 1
-        scheduled_strength = super().current_strength
+        scheduled_strength = (
+            self.initial_strength if self.constant_strength else super().current_strength
+        )
         unlocked = self._unlocked_limit()
+
+        current_loss = (
+            self.best_individual.fitness
+            if self.best_individual.fitness is not None
+            else float("inf")
+        )
+        prev_ind = self.best_individual
 
         best_candidate: Individual | None = None
         best_cand_loss = float("inf")
 
         for _ in range(self.lambda_offspring):
+            if self.fes >= self.max_fes:
+                break
             cand = self._generate_candidate(
                 scheduled_strength=scheduled_strength, unlocked=unlocked
             )
@@ -222,19 +270,11 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
             if loss < best_cand_loss:
                 best_cand_loss = loss
                 best_candidate = cand
+            self._notify_evaluation(cand)
 
-        current_loss = (
-            self.best_individual.fitness
-            if self.best_individual.fitness is not None
-            else float("inf")
-        )
-
-        # Aceita se melhorar estritamente (<= permite drift neutro seguro em platôs)
         if best_candidate is not None and best_cand_loss <= current_loss:
             strictly_better = best_cand_loss < current_loss
-            prev_ind = self.best_individual
             if self.self_adaptive_mutation and strictly_better:
-                # Suaviza a adoção das taxas vencedoras estilo jDE para evitar travamento prematuro
                 best_candidate.mut_strength = (
                     0.65 * best_candidate.mut_strength + 0.35 * prev_ind.mut_strength
                 )
@@ -248,7 +288,6 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
                     0.65 * best_candidate.respawn_prob + 0.35 * prev_ind.respawn_prob
                 )
             elif self.self_adaptive_mutation:
-                # Em empate neutro preserva as taxas atuais do campeão
                 best_candidate.mut_strength = prev_ind.mut_strength
                 best_candidate.med_rate = prev_ind.med_rate
                 best_candidate.reorder_prob = prev_ind.reorder_prob

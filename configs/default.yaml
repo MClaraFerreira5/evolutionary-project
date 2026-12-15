@@ -1,11 +1,14 @@
 # Configurações padrão do Projeto de Arte Evolucionária Geométrica
 
 image:
-  max_dimension: 180          # Redimensiona mantendo proporção para evolução rápida
+  max_dimension: 180          # Dimensão base padrão
+  fixed_size: [180, 180]      # Resolução fixa idêntica para todas as imagens e métodos (null = mantém proporção)
 
 evolution:
-  algorithm: "adaptive_es"    # Opções: "adaptive_es", "genetic_algo", "jde", "de" ou "moea"
-  generations: 10000
+  algorithm: "adaptive_es"    # Opções: "berg_1plus1", "adaptive_es", "genetic_algo", "jde", "de" ou "moea"
+  max_fes: 100000             # Orçamento estrito de Avaliações de Função (FES) — critério científico de parada
+  generations: 10000          # Legado (ignorado quando max_fes está definido)
+  seed: null                  # Seed inteira p/ reprodutibilidade exata em random e numpy (null = aleatória)
   num_genes: 150
   shape_types:
     - "triangle"

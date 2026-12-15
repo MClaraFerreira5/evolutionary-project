@@ -4,7 +4,6 @@ from datetime import datetime
 from pathlib import Path
 import threading
 import time
-from tkinter import filedialog, messagebox
 from PIL import Image
 
 from src.algorithms.base import EvolutionaryAlgorithm, GenerationStats
@@ -27,6 +26,7 @@ from src.utils.config import (
     ProjectConfig,
     create_demo_target_image,
     load_and_prepare_image,
+    set_global_seed,
 )
 from src.utils.pareto_plots import export_pareto_suite
 
@@ -48,13 +48,13 @@ def save_convergence_plot(
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    gens = [s.generation for s in history]
+    fes_vals = [s.fes if s.fes > 0 else s.generation for s in history]
     rel_fit = [s.relative_fitness for s in history]
     psnr = [s.psnr_db for s in history]
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.8), dpi=150)
 
-    ax1.plot(gens, rel_fit, color="#2563eb", linewidth=2.2, label="Nosso Algoritmo")
+    ax1.plot(fes_vals, rel_fit, color="#2563eb", linewidth=2.2, label="Nosso Algoritmo")
     ax1.axhline(
         baseline_pct,
         color="#dc2626",
@@ -62,15 +62,15 @@ def save_convergence_plot(
         linewidth=1.5,
         label=f"Artigo Base ({baseline_pct:.2f}%)",
     )
-    ax1.set_title("Convergência — Relative Fitness (%)")
-    ax1.set_xlabel("Geração")
+    ax1.set_title("Convergência — Relative Fitness (RN%)")
+    ax1.set_xlabel("Avaliações de Função (FES)")
     ax1.set_ylabel("Similaridade (%)")
     ax1.grid(True, alpha=0.3)
     ax1.legend(loc="lower right")
 
-    ax2.plot(gens, psnr, color="#059669", linewidth=2.2)
+    ax2.plot(fes_vals, psnr, color="#059669", linewidth=2.2)
     ax2.set_title("Qualidade de Reconstrução — PSNR (dB)")
-    ax2.set_xlabel("Geração")
+    ax2.set_xlabel("Avaliações de Função (FES)")
     ax2.set_ylabel("PSNR (dB)")
     ax2.grid(True, alpha=0.3)
 
@@ -90,7 +90,9 @@ def save_metrics_report(
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     lines = [
+        f"FES = {stats.fes}",
         f"Generation = {stats.generation}",
+        f"Seed = {config.seed}",
         f"Absolute Fitness = {int(round(stats.absolute_fitness))}",
         f"Relative Fitness = {stats.relative_fitness:.2f}",
         f"PSNR (dB) = {stats.psnr_db:.2f}",
@@ -200,11 +202,13 @@ def save_metrics_report(
 def launch_gui(config: ProjectConfig) -> None:
     """Inicializa a interface gráfica moderna em modo escuro com CustomTkinter."""
     try:
+        from tkinter import filedialog, messagebox
         import customtkinter as ctk
     except ImportError as exc:
         raise SystemExit(
-            "A biblioteca 'customtkinter' não está instalada neste ambiente.\n"
-            "Ative seu ambiente Conda e execute:\n"
+            "As bibliotecas gráficas ('tkinter' / 'customtkinter') não estão disponíveis neste ambiente.\n"
+            "Em servidores/Colab utilize o modo headless (`--cli` ou `python run_experiments.py`).\n"
+            "Localmente, ative seu ambiente Conda e execute:\n"
             "  pip install -r requirements.txt"
         ) from exc
 
@@ -280,7 +284,9 @@ def launch_gui(config: ProjectConfig) -> None:
             ctk_mod.CTkLabel(sidebar, text="Estratégia Evolucionária:").pack(
                 padx=16, pady=(12, 2), anchor="w"
             )
-            if self.cfg.algorithm == "adaptive_es":
+            if self.cfg.algorithm == "berg_1plus1":
+                initial_algo_label = "Baseline (1+1) — Berg"
+            elif self.cfg.algorithm == "adaptive_es":
                 initial_algo_label = "Adaptive (1+λ)"
             elif self.cfg.algorithm in ("jde", "de"):
                 initial_algo_label = "jDE / Evolução Diferencial"
@@ -294,6 +300,7 @@ def launch_gui(config: ProjectConfig) -> None:
                 sidebar,
                 variable=self.algo_var,
                 values=[
+                    "Baseline (1+1) — Berg",
                     "Adaptive (1+λ)",
                     "Algoritmo Genético",
                     "jDE / Evolução Diferencial",
@@ -451,11 +458,11 @@ def launch_gui(config: ProjectConfig) -> None:
             self.genes_entry.insert(0, str(self.cfg.num_genes))
             self.genes_entry.grid(row=1, column=0, padx=(0, 6), pady=2, sticky="ew")
 
-            ctk_mod.CTkLabel(params_frame, text="Gerações:").grid(
+            ctk_mod.CTkLabel(params_frame, text="Orçamento (FES):").grid(
                 row=0, column=1, sticky="w"
             )
             self.gens_entry = ctk_mod.CTkEntry(params_frame, width=105)
-            self.gens_entry.insert(0, str(self.cfg.generations))
+            self.gens_entry.insert(0, str(self.cfg.max_fes))
             self.gens_entry.grid(row=1, column=1, padx=(6, 0), pady=2, sticky="ew")
 
             self.guided_switch = ctk_mod.BooleanVar(value=self.cfg.use_error_guidance)
@@ -517,7 +524,7 @@ def launch_gui(config: ProjectConfig) -> None:
 
             self.lbl_gen = ctk_mod.CTkLabel(
                 metrics_bar,
-                text="Geração: 0",
+                text="FES: 0",
                 font=ctk_mod.CTkFont(size=15, weight="bold"),
             )
             self.lbl_gen.grid(row=0, column=0, padx=10, pady=12)
@@ -580,7 +587,7 @@ def launch_gui(config: ProjectConfig) -> None:
 
             self.lbl_status = ctk_mod.CTkLabel(
                 main_area,
-                text=f"Meta do artigo base: {self.cfg.paper_baseline_pct:.2f}% em 10.000 gerações",
+                text=f"Meta do artigo base: {self.cfg.paper_baseline_pct:.2f}% | Orçamento controlado por FES",
                 text_color="gray70",
             )
             self.lbl_status.grid(
@@ -612,19 +619,22 @@ def launch_gui(config: ProjectConfig) -> None:
 
             try:
                 num_genes = max(5, int(self.genes_entry.get().strip()))
-                generations = max(10, int(self.gens_entry.get().strip()))
+                max_fes = max(20, int(float(self.gens_entry.get().strip())))
             except ValueError:
                 messagebox.showerror(
                     "Valor Inválido",
-                    "Nº de Formas e Gerações devem ser números inteiros.",
+                    "Nº de Formas e Orçamento (FES) devem ser números válidos.",
                 )
                 return False
 
             self.cfg.shape_types = shapes
             self.cfg.num_genes = num_genes
-            self.cfg.generations = generations
+            self.cfg.max_fes = max_fes
+            self.cfg.generations = max_fes
             selected_algo = self.algo_var.get()
-            if selected_algo.startswith("Adaptive"):
+            if selected_algo.startswith("Baseline"):
+                self.cfg.algorithm = "berg_1plus1"
+            elif selected_algo.startswith("Adaptive"):
                 self.cfg.algorithm = "adaptive_es"
             elif selected_algo.startswith("jDE"):
                 algo_code, is_adaptive, strat = self._de_variants.get(
@@ -670,6 +680,9 @@ def launch_gui(config: ProjectConfig) -> None:
             if not self._read_ui_config():
                 return
 
+            if self.cfg.seed is not None:
+                set_global_seed(self.cfg.seed)
+
             self.evaluator = FitnessEvaluator(
                 self.target_pil,
                 mode=self.cfg.fitness_mode,  # type: ignore[arg-type]
@@ -710,15 +723,26 @@ def launch_gui(config: ProjectConfig) -> None:
                 return
             try:
                 self.target_pil = load_and_prepare_image(
-                    path, max_dimension=self.cfg.max_dimension
+                    path,
+                    max_dimension=self.cfg.max_dimension,
+                    fixed_size=self.cfg.fixed_size,
                 )
                 self._reset_simulation()
-                self.lbl_status.configure(text=f"Imagem carregada: {Path(path).name}")
+                self.lbl_status.configure(
+                    text=f"Imagem carregada: {Path(path).name} ({self.target_pil.size[0]}×{self.target_pil.size[1]})"
+                )
             except Exception as exc:
                 messagebox.showerror("Erro ao abrir imagem", str(exc))
 
         def _use_demo_image(self) -> None:
-            self.target_pil = create_demo_target_image(self.cfg.max_dimension)
+            demo_dim = (
+                self.cfg.fixed_size[0]
+                if self.cfg.fixed_size is not None
+                else self.cfg.max_dimension
+            )
+            self.target_pil = create_demo_target_image(demo_dim)
+            if self.cfg.fixed_size is not None and self.target_pil.size != self.cfg.fixed_size:
+                self.target_pil = self.target_pil.resize(self.cfg.fixed_size)
             self._reset_simulation()
             self.lbl_status.configure(text="Imagem artística de demonstração ativa.")
 
@@ -732,12 +756,13 @@ def launch_gui(config: ProjectConfig) -> None:
                 self._reset_simulation()
             assert self.algo is not None
 
-            if self.algo.generation >= self.cfg.generations:
-                # Permite adicionar mais gerações caso já tenha concluído
-                self.cfg.generations += 5000
-                self.algo.max_generations = self.cfg.generations
+            if self.algo.fes >= self.cfg.max_fes:
+                # Permite adicionar mais FES caso o orçamento já tenha concluído
+                self.cfg.max_fes += 50000
+                self.cfg.generations = self.cfg.max_fes
+                self.algo.max_fes = self.cfg.max_fes
                 self.gens_entry.delete(0, "end")
-                self.gens_entry.insert(0, str(self.cfg.generations))
+                self.gens_entry.insert(0, str(self.cfg.max_fes))
 
             self._running = True
             self.start_btn.configure(
@@ -745,24 +770,29 @@ def launch_gui(config: ProjectConfig) -> None:
                 fg_color="#d97706",
                 hover_color="#b45309",
             )
-            self.lbl_status.configure(text="Evoluindo formas geométricas...")
+            self.lbl_status.configure(text="Evoluindo formas geométricas (limitado por FES)...")
             self._worker = threading.Thread(target=self._evolution_loop, daemon=True)
             self._worker.start()
 
         def _evolution_loop(self) -> None:
             assert self.algo is not None
             last_ui_push = 0.0
+            log_step_fes = max(100, self.cfg.max_fes // 200)
+            next_hist_fes = ((self.algo.fes // log_step_fes) + 1) * log_step_fes
 
-            while self._running and self.algo.generation < self.cfg.generations:
+            while self._running and self.algo.fes < self.cfg.max_fes:
+                prev_fes = self.algo.fes
                 improved = self.algo.step()
+                if self.algo.fes <= prev_fes:
+                    break
                 now = time.perf_counter()
 
-                # Salva ponto no histórico de gráfico a cada 100 gerações
                 if (
-                    self.algo.generation % 100 == 0
-                    or self.algo.generation >= self.cfg.generations
+                    self.algo.fes >= next_hist_fes
+                    or self.algo.fes >= self.cfg.max_fes
                 ):
                     stats = self.algo.record_metrics()
+                    next_hist_fes = ((self.algo.fes // log_step_fes) + 1) * log_step_fes
                     with self._lock:
                         self._latest_best = self.algo.best_individual.clone()
                         self._latest_stats = stats
@@ -781,6 +811,7 @@ def launch_gui(config: ProjectConfig) -> None:
                         elapsed_sec=now - self.algo.start_time,
                         ssim=stats_dict["ssim"],
                         delta_e_lab=stats_dict["delta_e_lab"],
+                        fes=self.algo.fes,
                     )
                     with self._lock:
                         self._latest_best = self.algo.best_individual.clone()
@@ -817,7 +848,7 @@ def launch_gui(config: ProjectConfig) -> None:
             self.gen_img_label.image = ctk_gen  # type: ignore[attr-defined]
 
             self.lbl_gen.configure(
-                text=f"Geração: {stats.generation} / {self.cfg.generations}"
+                text=f"FES: {stats.fes} / {self.cfg.max_fes}"
             )
             beat_paper = stats.relative_fitness >= self.cfg.paper_baseline_pct
             self.lbl_rel.configure(
@@ -829,7 +860,7 @@ def launch_gui(config: ProjectConfig) -> None:
             self.lbl_ssim.configure(text=f"SSIM: {stats.ssim:.3f}")
             self.lbl_time.configure(text=f"Tempo: {stats.elapsed_sec:.1f}s")
             self.progress.set(
-                min(1.0, stats.generation / max(1, self.cfg.generations))
+                min(1.0, stats.fes / max(1, self.cfg.max_fes))
             )
             if self._running:
                 moea_live = unwrap_moea(self.algo)
@@ -853,7 +884,7 @@ def launch_gui(config: ProjectConfig) -> None:
             ):
                 self._worker = None
                 self.start_btn.configure(
-                    text="▶ Continuar (+5000 ger.)",
+                    text="▶ Continuar (+50k FES)",
                     fg_color="#16a34a",
                     hover_color="#15803d",
                 )

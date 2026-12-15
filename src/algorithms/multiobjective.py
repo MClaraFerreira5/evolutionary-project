@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import random
-from typing import Literal, Sequence
+from typing import Callable, Literal, Sequence
 import numpy as np
 
 from src.algorithms.base import EvolutionaryAlgorithm
@@ -157,10 +157,13 @@ class MultiObjectiveEvolution(EvolutionaryAlgorithm):
         tau_cr: float = 0.10,
         num_genes: int = 150,
         shape_types: Sequence[str] = ("triangle", "circle", "rectangle"),
-        max_generations: int = 10000,
+        max_fes: int | None = None,
+        max_generations: int = 100000,
         initial_strength: float = 1.0,
         min_strength: float = 0.10,
         seed_individual: Individual | None = None,
+        skip_init_eval: bool = False,
+        eval_observer: Callable[[Individual | None], None] | None = None,
     ) -> None:
         if complexity_metric not in VALID_COMPLEXITY_METRICS:
             raise ValueError(
@@ -171,9 +174,12 @@ class MultiObjectiveEvolution(EvolutionaryAlgorithm):
             evaluator=evaluator,
             num_genes=num_genes,
             shape_types=shape_types,
+            max_fes=max_fes,
             max_generations=max_generations,
             initial_strength=initial_strength,
             min_strength=min_strength,
+            init_random_best=False,
+            eval_observer=eval_observer,
         )
 
         self.population_size = max(8, int(population_size))
@@ -202,7 +208,8 @@ class MultiObjectiveEvolution(EvolutionaryAlgorithm):
         self.entries: list[ParetoEntry] = []
         self.archive: list[ParetoEntry] = []
 
-        self._initialize_stratified_population(seed_individual=seed_individual)
+        if not skip_init_eval:
+            self._initialize_stratified_population(seed_individual=seed_individual)
 
     def _evaluate_entry(
         self,
@@ -244,7 +251,7 @@ class MultiObjectiveEvolution(EvolutionaryAlgorithm):
         if vec is None:
             vec = self.codec.encode_individual(ind, randomize_latent=True)
 
-        return ParetoEntry(
+        entry = ParetoEntry(
             individual=ind,
             vector=vec,
             f1_loss=metrics["loss"],
@@ -257,6 +264,9 @@ class MultiObjectiveEvolution(EvolutionaryAlgorithm):
             f_scale=self.f_init if f_scale is None else f_scale,
             cr_rate=self.cr_init if cr_rate is None else cr_rate,
         )
+        self._update_archive([entry])
+        self._notify_evaluation(ind)
+        return entry
 
     def _initialize_stratified_population(
         self,
@@ -265,9 +275,12 @@ class MultiObjectiveEvolution(EvolutionaryAlgorithm):
         """Inicializa a população cobrindo todo o espectro de complexidade [2 .. num_genes] formas."""
         min_k = min(self.num_genes, max(2, self.num_genes // 25))
         initial_entries: list[ParetoEntry] = []
+        init_count = max(2, min(self.population_size, self.max_fes))
 
-        for idx in range(self.population_size):
-            frac = idx / max(1, self.population_size - 1)
+        for idx in range(init_count):
+            if self.fes >= self.max_fes:
+                break
+            frac = idx / max(1, init_count - 1)
             active_budget = max(
                 1,
                 min(
@@ -299,7 +312,6 @@ class MultiObjectiveEvolution(EvolutionaryAlgorithm):
             assign_crowding_distance(front)
 
         self.entries = initial_entries
-        self._update_archive(initial_entries)
         self._sync_best_individual()
 
     def _update_archive(self, candidates: Sequence[ParetoEntry]) -> None:
@@ -443,6 +455,8 @@ class MultiObjectiveEvolution(EvolutionaryAlgorithm):
         )
 
     def _tournament_select(self) -> ParetoEntry:
+        if len(self.entries) < 2:
+            return self.entries[0]
         a, b = random.sample(self.entries, 2)
         if a.rank != b.rank:
             return a if a.rank < b.rank else b
@@ -708,20 +722,31 @@ class MultiObjectiveEvolution(EvolutionaryAlgorithm):
         return next_entries
 
     def step(self) -> bool:
-        """Executa 1 geração completa do NSGA-II + jDE Multiforma e atualiza o arquivo de Pareto."""
+        """Executa 1 geração do NSGA-II + jDE Multiforma respeitando estritamente `self.max_fes`."""
+        if self.fes >= self.max_fes or not self.entries:
+            return False
+
         self.generation += 1
+        prev_best_loss = (
+            self.best_individual.fitness
+            if self.best_individual.fitness is not None
+            else float("inf")
+        )
         strength = self.current_strength
 
         sorted_by_f2 = sorted(self.entries, key=lambda e: e.f2_complexity)
         pos_map = {id(entry): idx for idx, entry in enumerate(sorted_by_f2)}
 
-        offspring: list[ParetoEntry] = [
-            self._produce_offspring(sorted_by_f2, pos_map, strength)
-            for _ in range(self.population_size)
-        ]
+        offspring: list[ParetoEntry] = []
+        reg_limit = max(0, self.population_size - (1 if self.archive else 0))
 
-        # Sempre injeta 1 candidato focado no topo da fronteira (máxima qualidade) para não perder ritmo no extremo direito
-        if self.archive:
+        for _ in range(reg_limit):
+            if self.fes >= self.max_fes:
+                break
+            offspring.append(self._produce_offspring(sorted_by_f2, pos_map, strength))
+
+        # Dedica a última vaga da geração ao refinamento direto do topo da fronteira (sem desperdiçar FES!)
+        if self.archive and self.fes < self.max_fes:
             top_parent = self.archive[-1]
             top_clone = top_parent.individual.clone()
             act = [i for i, g in enumerate(top_clone.genes) if g.active]
@@ -744,18 +769,24 @@ class MultiObjectiveEvolution(EvolutionaryAlgorithm):
                 )
                 top_clone.genes[slot].active = True
             vec_top = self.codec.encode_individual(top_clone, randomize_latent=False)
-            offspring[-1] = self._evaluate_entry(
-                top_clone,
-                vec=vec_top,
-                f_scale=top_parent.f_scale,
-                cr_rate=top_parent.cr_rate,
+            offspring.append(
+                self._evaluate_entry(
+                    top_clone,
+                    vec=vec_top,
+                    f_scale=top_parent.f_scale,
+                    cr_rate=top_parent.cr_rate,
+                )
             )
 
-        self._update_archive(offspring)
-        self.entries = self._select_next_population(self.entries + offspring)
-        improved = self._sync_best_individual()
+        if offspring:
+            self.entries = self._select_next_population(self.entries + offspring)
 
-        if improved:
+        new_best_loss = (
+            self.best_individual.fitness
+            if self.best_individual.fitness is not None
+            else float("inf")
+        )
+        if new_best_loss < prev_best_loss - 1e-12:
             self.stagnant_steps = 0
             return True
 

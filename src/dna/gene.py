@@ -185,11 +185,15 @@ class Circle(Gene):
             self.rx = max(1, int(abs(x1 - x0) / 2))
             self.ry = max(1, int(abs(y1 - y0) / 2))
         else:
-            self.cx = cx if cx is not None else random.randint(0, self.width)
-            self.cy = cy if cy is not None else random.randint(0, self.height)
-            base_r = random.randint(2, max(3, min(max_r_x, max_r_y)))
-            self.rx = rx if rx is not None else base_r
-            self.ry = ry if ry is not None else base_r
+            self.cx = int(cx) if cx is not None else random.randint(0, self.width)
+            self.cy = int(cy) if cy is not None else random.randint(0, self.height)
+            if rx is None or ry is None:
+                base_r = random.randint(2, max(3, min(max_r_x, max_r_y)))
+                self.rx = int(rx) if rx is not None else base_r
+                self.ry = int(ry) if ry is not None else base_r
+            else:
+                self.rx = int(rx)
+                self.ry = int(ry)
 
     @property
     def bbox(self) -> list[int]:

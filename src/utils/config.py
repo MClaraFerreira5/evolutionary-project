@@ -3,8 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
+import random
 from typing import Any
-from PIL import Image, ImageDraw
+import numpy as np
+from PIL import Image, ImageDraw, ImageOps
 
 try:
     import yaml
@@ -12,13 +14,48 @@ except ImportError:  # pragma: no cover
     yaml = None  # type: ignore[assignment]
 
 
+def set_global_seed(seed: int | None) -> int | None:
+    """Fixa a semente global tanto do `random` padrão do Python quanto do `numpy.random`."""
+    if seed is None:
+        return None
+    s = int(seed)
+    random.seed(s)
+    np.random.seed(s % (2**32))
+    return s
+
+
+def parse_fixed_size(val: Any) -> tuple[int, int] | None:
+    """Interpreta resolução fixa `[W, H]` ou string `'WxH'` / `'180'`."""
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple)) and len(val) == 2:
+        return (max(16, int(val[0])), max(16, int(val[1])))
+    if isinstance(val, int):
+        d = max(16, int(val))
+        return (d, d)
+    if isinstance(val, str):
+        cleaned = val.strip().lower()
+        if cleaned in ("", "none", "null", "auto"):
+            return None
+        if "x" in cleaned:
+            parts = cleaned.split("x", 1)
+            return (max(16, int(parts[0])), max(16, int(parts[1])))
+        d = max(16, int(cleaned))
+        return (d, d)
+    return None
+
+
 @dataclass
 class ProjectConfig:
     max_dimension: int = 180
+    fixed_size: tuple[int, int] | None = (180, 180)
 
     algorithm: str = "adaptive_es"
+    max_fes: int = 100000
     generations: int = 10000
+    seed: int | None = None
     num_genes: int = 150
+    berg_strength: float = 0.50
     shape_types: list[str] = field(
         default_factory=lambda: ["triangle", "circle", "rectangle"]
     )
@@ -86,9 +123,14 @@ class ProjectConfig:
         mo_sec = raw.get("multiobjective", {})
 
         cfg.max_dimension = int(img_sec.get("max_dimension", cfg.max_dimension))
+        if "fixed_size" in img_sec:
+            cfg.fixed_size = parse_fixed_size(img_sec.get("fixed_size"))
 
         cfg.algorithm = str(evo_sec.get("algorithm", cfg.algorithm))
         cfg.generations = int(evo_sec.get("generations", cfg.generations))
+        cfg.max_fes = int(float(evo_sec.get("max_fes", cfg.max_fes)))
+        raw_seed = evo_sec.get("seed", cfg.seed)
+        cfg.seed = int(raw_seed) if raw_seed is not None else None
         cfg.num_genes = int(evo_sec.get("num_genes", cfg.num_genes))
         cfg.shape_types = list(evo_sec.get("shape_types", cfg.shape_types))
         cfg.initial_strength = float(evo_sec.get("initial_strength", cfg.initial_strength))
@@ -161,13 +203,33 @@ class ProjectConfig:
         return cfg
 
 
-def load_and_prepare_image(path: str | Path, max_dimension: int = 180) -> Image.Image:
-    """Carrega uma imagem de entrada, converte para RGB e redimensiona preservando proporção."""
+def load_and_prepare_image(
+    path: str | Path,
+    max_dimension: int = 180,
+    fixed_size: tuple[int, int] | None = None,
+) -> Image.Image:
+    """Carrega uma imagem de entrada em RGB e garante resolução padronizada idêntica para todos os métodos.
+
+    - Se `fixed_size=(W, H)` for fornecido, aplica recorte central + redimensionamento Lanczos
+      sem distorção geométrica para garantir dimensão exata `(W, H)` em todo o dataset.
+    - Caso contrário, normaliza a maior dimensão exatamente para `max_dimension`.
+    """
     img = Image.open(path).convert("RGB")
+    if fixed_size is not None:
+        target_wh = (max(16, int(fixed_size[0])), max(16, int(fixed_size[1])))
+        if img.size != target_wh:
+            img = ImageOps.fit(
+                img,
+                target_wh,
+                method=Image.Resampling.LANCZOS,
+                centering=(0.5, 0.5),
+            )
+        return img
+
     w, h = img.size
     longest = max(w, h)
-    if longest > max_dimension:
-        scale = max_dimension / float(longest)
+    if longest != max_dimension:
+        scale = max_dimension / float(max(1, longest))
         new_size = (max(16, int(round(w * scale))), max(16, int(round(h * scale))))
         img = img.resize(new_size, Image.Resampling.LANCZOS)
     return img
