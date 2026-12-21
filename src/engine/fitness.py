@@ -56,31 +56,38 @@ def rgb_to_cielab(rgb: np.ndarray) -> np.ndarray:
     return np.stack((l_star, a_star, b_star), axis=-1).astype(np.float32)
 
 
-def _box_filter_1d(arr: np.ndarray, radius: int, axis: int) -> np.ndarray:
-    """Média móvel 1D exata em O(N) via soma acumulada float64 (imune a erro numérico)."""
-    win = 2 * radius + 1
-    pad_spec = [(0, 0)] * arr.ndim
-    pad_spec[axis] = (radius, radius)
-    padded = np.pad(arr, pad_spec, mode="reflect")
-
-    zero_shape = list(padded.shape)
-    zero_shape[axis] = 1
-    zeros = np.zeros(zero_shape, dtype=np.float64)
-    cs = np.cumsum(np.concatenate([zeros, padded], axis=axis), axis=axis, dtype=np.float64)
-
-    sl_hi = [slice(None)] * arr.ndim
-    sl_lo = [slice(None)] * arr.ndim
-    sl_hi[axis] = slice(win, None)
-    sl_lo[axis] = slice(None, -win)
-    return (cs[tuple(sl_hi)] - cs[tuple(sl_lo)]) / float(win)
+# Kernel Gaussiano 1D separável 11x11 (raio=5, sigma=1.5) padrão de Wang et al. (2004) para o SSIM
+_GAUSS_COORDS = np.arange(-5, 6, dtype=np.float64)
+_SSIM_GAUSS_1D: np.ndarray = np.exp(-(_GAUSS_COORDS * _GAUSS_COORDS) / (2.0 * 1.5 * 1.5))
+_SSIM_GAUSS_1D /= np.sum(_SSIM_GAUSS_1D)
 
 
-def _smooth_window_2d(arr: np.ndarray, radius: int = 2) -> np.ndarray:
-    """Janela suave 2D B-spline/tent 9x9 (2 passagens separáveis 5x5) aproximando Gaussiana do SSIM."""
-    out = _box_filter_1d(arr, radius=radius, axis=0)
-    out = _box_filter_1d(out, radius=radius, axis=1)
-    out = _box_filter_1d(out, radius=radius, axis=0)
-    out = _box_filter_1d(out, radius=radius, axis=1)
+def _gaussian_filter_11x11(arr: np.ndarray) -> np.ndarray:
+    """Convolução Gaussiana 2D separável 11x11 (sigma=1.5) exata em float64 com bordas refletidas,
+    seguindo a especificação padrão de Wang et al. (2004) / scikit-image.
+    """
+    arr64 = arr.astype(np.float64, copy=False)
+    r = 5
+    k = _SSIM_GAUSS_1D
+
+    # Eixo vertical (H) aproveitando simetria k[5-d] == k[5+d]
+    pad_y = [(0, 0)] * arr64.ndim
+    pad_y[0] = (r, r)
+    py = np.pad(arr64, pad_y, mode="reflect")
+    h = arr64.shape[0]
+    tmp = k[r] * py[r : r + h]
+    for d in range(1, r + 1):
+        tmp = tmp + k[r + d] * (py[r - d : r - d + h] + py[r + d : r + d + h])
+
+    # Eixo horizontal (W)
+    pad_x = [(0, 0)] * arr64.ndim
+    pad_x[1] = (r, r)
+    px = np.pad(tmp, pad_x, mode="reflect")
+    w = arr64.shape[1]
+    out = k[r] * px[:, r : r + w]
+    for d in range(1, r + 1):
+        out = out + k[r + d] * (px[:, r - d : r - d + w] + px[:, r + d : r + d + w])
+
     return out
 
 
@@ -171,14 +178,21 @@ class FitnessEvaluator:
         # Denominador máximo possível para o Relative Fitness (%) do artigo base
         self._max_l1_error: float = float(self.height * self.width * 3 * 255.0)
 
-        # Pré-cálculo único do alvo em CIE L*a*b* e das estatísticas locais de janela do SSIM
+        # Pré-cálculo único do alvo em CIE L*a*b* e das estatísticas Gaussianas 11x11 (sigma=1.5) do SSIM
         self.target_lab: np.ndarray = rgb_to_cielab(self.target_rgb)
         t64 = self.target_rgb.astype(np.float64)
-        self._ssim_mu_t: np.ndarray = _smooth_window_2d(t64)
+        self._ssim_mu_t: np.ndarray = _gaussian_filter_11x11(t64)
         self._ssim_mu_t_sq: np.ndarray = self._ssim_mu_t * self._ssim_mu_t
         self._ssim_sigma_t_sq: np.ndarray = np.maximum(
-            0.0, _smooth_window_2d(t64 * t64) - self._ssim_mu_t_sq
+            0.0, _gaussian_filter_11x11(t64 * t64) - self._ssim_mu_t_sq
         )
+
+        # Máscara da faixa de fronteira central (2x2 tiles, +-2 px) para medir a costura de Zamuda
+        seam_mask = np.zeros((self.height, self.width), dtype=bool)
+        mx, my = self.width // 2, self.height // 2
+        seam_mask[:, max(0, mx - 2) : min(self.width, mx + 2)] = True
+        seam_mask[max(0, my - 2) : min(self.height, my + 2), :] = True
+        self._seam_mask_2x2: np.ndarray = seam_mask
 
     def constrain_genes_to_tile(self, genes: Sequence[Gene]) -> None:
         """Mantém formas contidas nas bordas INTERNAS da ROI do tile para que 100% dos pixels
@@ -295,12 +309,12 @@ class FitnessEvaluator:
         return dist_sq / 9.0
 
     def compute_ssim(self, rendered_rgb: np.ndarray) -> float:
-        """Calcula o índice de similaridade estrutural SSIM multicanal em [-1.0, 1.0] (Wang et al., 2004)."""
+        """Calcula o índice SSIM multicanal com janela Gaussiana 11x11 (sigma=1.5) padrão (Wang et al., 2004)."""
         x64 = rendered_rgb.astype(np.float64)
-        mu_x = _smooth_window_2d(x64)
+        mu_x = _gaussian_filter_11x11(x64)
         mu_x_sq = mu_x * mu_x
-        sigma_x_sq = np.maximum(0.0, _smooth_window_2d(x64 * x64) - mu_x_sq)
-        sigma_xt = _smooth_window_2d(x64 * self.target_rgb) - (
+        sigma_x_sq = np.maximum(0.0, _gaussian_filter_11x11(x64 * x64) - mu_x_sq)
+        sigma_xt = _gaussian_filter_11x11(x64 * self.target_rgb) - (
             mu_x * self._ssim_mu_t
         )
 
@@ -382,8 +396,13 @@ class FitnessEvaluator:
             else float(10.0 * np.log10((255.0**2) / mse))
         )
         ssim_val = self.compute_ssim(rendered_rgb)
-        lab_sq = self._cielab_sq_error(rendered_rgb)
-        delta_e = float(np.mean(np.sqrt(np.maximum(0.0, lab_sq))))
+        lab_de_map = np.sqrt(np.maximum(0.0, self._cielab_sq_error(rendered_rgb)))
+        delta_e = float(np.mean(lab_de_map))
+        seam_delta_e = (
+            float(np.mean(lab_de_map[self._seam_mask_2x2]))
+            if np.any(self._seam_mask_2x2)
+            else delta_e
+        )
 
         return {
             "loss": self.evaluate(rendered_rgb, num_active_genes=num_active_genes),
@@ -393,4 +412,5 @@ class FitnessEvaluator:
             "psnr_db": psnr_db,
             "ssim": ssim_val,
             "delta_e_lab": delta_e,
+            "seam_delta_e_lab": seam_delta_e,
         }

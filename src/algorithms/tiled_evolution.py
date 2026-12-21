@@ -771,7 +771,7 @@ def create_evolution_engine(
             else cfg.initial_strength
         )
 
-        # Baseline (1+1) simples estilo Berg: AdaptiveHillClimber com todas as extensões desligadas
+        # Baseline (1+1) simples estilo Berg: AdaptiveHillClimber com todas as extensões desligadas e 100% formas ativas
         if cfg.algorithm == "berg_1plus1":
             return AdaptiveHillClimber(
                 evaluator=sub_eval,
@@ -784,6 +784,7 @@ def create_evolution_engine(
                 guided_respawn_rate=0.0,
                 self_adaptive_mutation=False,
                 constant_strength=True,
+                allow_gene_toggle=False,
                 shape_types=cfg.shape_types,
                 max_fes=sub_max_fes,
                 initial_strength=cfg.berg_strength,
@@ -845,6 +846,10 @@ def create_evolution_engine(
             )
 
         if cfg.algorithm == "adaptive_es":
+            eff_init_s = cfg.berg_strength if cfg.constant_strength else init_str
+            eff_min_s = (
+                cfg.berg_strength if cfg.constant_strength else cfg.min_strength
+            )
             return AdaptiveHillClimber(
                 evaluator=sub_eval,
                 num_genes=sub_genes,
@@ -860,11 +865,12 @@ def create_evolution_engine(
                 ),
                 self_adaptive_mutation=cfg.self_adaptive_mutation,
                 tau_mutation=cfg.tau_mutation,
-                constant_strength=False,
+                constant_strength=cfg.constant_strength,
+                allow_gene_toggle=cfg.allow_gene_toggle,
                 shape_types=cfg.shape_types,
                 max_fes=sub_max_fes,
-                initial_strength=init_str,
-                min_strength=cfg.min_strength,
+                initial_strength=eff_init_s,
+                min_strength=eff_min_s,
                 skip_init_eval=skip_init_eval,
                 eval_observer=eval_observer,
             )

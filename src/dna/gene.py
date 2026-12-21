@@ -63,25 +63,34 @@ class Gene:
     def _mutate_geometry(self, strength: float = 1.0, medium: bool = False) -> None:
         raise NotImplementedError("Subclasses devem implementar _mutate_geometry()")
 
-    def mutate(self, strength: float = 1.0, medium_rate: float = 0.15) -> None:
+    def mutate(
+        self,
+        strength: float = 1.0,
+        medium_rate: float = 0.15,
+        allow_toggle: bool = True,
+    ) -> None:
         """Aplica mutação suave (soft) ou média (medium) na forma, cor ou ativação.
 
         Args:
             strength: Fator de escala da mutação (1.0 = normal, <1.0 = ajuste fino).
             medium_rate: Probabilidade de aplicar um salto médio em vez de suave.
+            allow_toggle: Se False (ex: baseline Berg), mantém `active` fixo sem poda de 3%.
         """
         is_medium = random.random() < medium_rate
         roll = random.random()
 
-        if roll < 0.55:
-            # Mutação geométrica (posição / tamanho / vértices)
-            self._mutate_geometry(strength=strength, medium=is_medium)
-        elif roll < 0.97:
-            # Mutação de cor / opacidade
-            self._mutate_color(strength=strength, medium=is_medium)
+        if allow_toggle:
+            if roll < 0.55:
+                self._mutate_geometry(strength=strength, medium=is_medium)
+            elif roll < 0.97:
+                self._mutate_color(strength=strength, medium=is_medium)
+            else:
+                self.active = not self.active
         else:
-            # Pequena chance de ativar/desativar o gene (poda natural)
-            self.active = not self.active
+            if roll < (0.55 / 0.97):
+                self._mutate_geometry(strength=strength, medium=is_medium)
+            else:
+                self._mutate_color(strength=strength, medium=is_medium)
 
     def draw(self, draw: ImageDraw.ImageDraw) -> None:
         raise NotImplementedError("Subclasses devem implementar draw()")

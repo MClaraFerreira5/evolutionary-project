@@ -56,6 +56,8 @@ class ProjectConfig:
     seed: int | None = None
     num_genes: int = 150
     berg_strength: float = 0.50
+    constant_strength: bool = False
+    allow_gene_toggle: bool = True
     shape_types: list[str] = field(
         default_factory=lambda: ["triangle", "circle", "rectangle"]
     )

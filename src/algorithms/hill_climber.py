@@ -31,6 +31,7 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
         self_adaptive_mutation: bool = True,
         tau_mutation: float = 0.12,
         constant_strength: bool = False,
+        allow_gene_toggle: bool = True,
         shape_types: Sequence[str] = ("triangle", "circle", "rectangle"),
         max_fes: int | None = None,
         max_generations: int = 100000,
@@ -59,6 +60,7 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
         self.self_adaptive_mutation = bool(self_adaptive_mutation)
         self.tau_mutation = float(tau_mutation)
         self.constant_strength = bool(constant_strength)
+        self.allow_gene_toggle = bool(allow_gene_toggle)
 
         self._cached_best_render: np.ndarray | None = None
 
@@ -216,9 +218,12 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
         ):
             candidate.genes[idx] = self._create_error_guided_gene(eff_strength)
         else:
-            if not self.constant_strength:
-                candidate.genes[idx].active = True
-            candidate.genes[idx].mutate(strength=eff_strength, medium_rate=eff_med)
+            candidate.genes[idx].active = True
+            candidate.genes[idx].mutate(
+                strength=eff_strength,
+                medium_rate=eff_med,
+                allow_toggle=self.allow_gene_toggle,
+            )
             if (
                 not self.constant_strength
                 and eff_strength > 0.5
@@ -227,7 +232,9 @@ class AdaptiveHillClimber(EvolutionaryAlgorithm):
             ):
                 idx2 = random.randint(0, unlocked - 1)
                 candidate.genes[idx2].mutate(
-                    strength=eff_strength, medium_rate=eff_med
+                    strength=eff_strength,
+                    medium_rate=eff_med,
+                    allow_toggle=self.allow_gene_toggle,
                 )
 
         if unlocked >= 2 and random.random() < eff_reorder:

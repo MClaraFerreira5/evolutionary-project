@@ -28,14 +28,42 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
 ALGO_PRESETS: dict[str, dict[str, object]] = {
     "berg_1plus1": {"algorithm": "berg_1plus1", "tiling_mode": "off"},
-    "adaptive_es": {"algorithm": "adaptive_es", "tiling_mode": "off"},
+    # Escada de Ablação E2 do Hill Climber (1+1):
+    "es_unlock": {
+        "algorithm": "adaptive_es",
+        "tiling_mode": "off",
+        "progressive_unlock": True,
+        "use_error_guidance": False,
+        "self_adaptive_mutation": False,
+        "constant_strength": True,
+        "allow_gene_toggle": False,
+    },
+    "es_unlock_guided": {
+        "algorithm": "adaptive_es",
+        "tiling_mode": "off",
+        "progressive_unlock": True,
+        "use_error_guidance": True,
+        "self_adaptive_mutation": False,
+        "constant_strength": True,
+        "allow_gene_toggle": True,
+    },
+    "adaptive_es": {
+        "algorithm": "adaptive_es",
+        "tiling_mode": "off",
+        "progressive_unlock": True,
+        "use_error_guidance": True,
+        "self_adaptive_mutation": True,
+        "constant_strength": False,
+        "allow_gene_toggle": True,
+    },
     "genetic_algo": {"algorithm": "genetic_algo", "tiling_mode": "off"},
     "jde": {"algorithm": "jde", "de_self_adaptive": True, "tiling_mode": "off"},
     "de": {"algorithm": "de", "de_self_adaptive": False, "tiling_mode": "off"},
-    "jde_tiled": {
+    # Variantes de Tiling E3 (Costura de Zamuda):
+    "jde_naive": {
         "algorithm": "jde",
         "de_self_adaptive": True,
-        "tiling_mode": "overlap_and_global",
+        "tiling_mode": "naive",
         "tile_grid": 2,
     },
     "jde_overlap": {
@@ -50,7 +78,32 @@ ALGO_PRESETS: dict[str, dict[str, object]] = {
         "tiling_mode": "initial_then_global",
         "tile_grid": 2,
     },
+    "jde_tiled": {
+        "algorithm": "jde",
+        "de_self_adaptive": True,
+        "tiling_mode": "overlap_and_global",
+        "tile_grid": 2,
+    },
     "moea": {"algorithm": "moea", "tiling_mode": "off"},
+}
+
+EXPERIMENT_SUITES: dict[str, dict[str, object]] = {
+    "E1": {
+        "algos": ["berg_1plus1", "adaptive_es", "genetic_algo", "jde", "jde_tiled"],
+        "fitness_modes": ["perceptual_edge"],
+    },
+    "E2": {
+        "algos": ["berg_1plus1", "es_unlock", "es_unlock_guided", "adaptive_es"],
+        "fitness_modes": ["perceptual_edge"],
+    },
+    "E3": {
+        "algos": ["jde", "jde_naive", "jde_overlap", "jde_init_global", "jde_tiled"],
+        "fitness_modes": ["perceptual_edge"],
+    },
+    "E4": {
+        "algos": ["adaptive_es", "jde_tiled"],
+        "fitness_modes": ["l1", "perceptual_edge", "ssim_lab"],
+    },
 }
 
 DEFAULT_ALGOS = [
@@ -258,6 +311,12 @@ def parse_args() -> argparse.Namespace:
         help="Arquivo YAML base de configuração.",
     )
     parser.add_argument(
+        "--experiment",
+        choices=list(EXPERIMENT_SUITES.keys()),
+        default=None,
+        help="Atalho para os experimentos do artigo (E1=Principal, E2=Ablação 1+1, E3=Tiling, E4=Fitness Guia).",
+    )
+    parser.add_argument(
         "--images",
         nargs="*",
         default=None,
@@ -267,15 +326,15 @@ def parse_args() -> argparse.Namespace:
         "--algos",
         nargs="+",
         choices=list(ALGO_PRESETS.keys()),
-        default=DEFAULT_ALGOS,
+        default=None,
         help=f"Algoritmos a comparar (padrão: {' '.join(DEFAULT_ALGOS)}).",
     )
     parser.add_argument(
         "--seeds",
         nargs="+",
         type=int,
-        default=[0, 1, 2],
-        help="Lista de seeds inteiras independentes (ex: --seeds 0 1 2 3 4).",
+        default=None,
+        help="Lista de seeds inteiras independentes (padrão: 0..14 quando --experiment é usado, senão 0 1 2).",
     )
     parser.add_argument(
         "--max-fes",
@@ -300,9 +359,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--fitness",
+        nargs="+",
         choices=list(FitnessEvaluator.VALID_MODES),
         default=None,
-        help="Sobrescreve a função fitness guia para todas as execuções.",
+        help="Uma ou mais funções fitness guia a comparar (ex: --fitness l1 perceptual_edge ssim_lab).",
     )
     parser.add_argument(
         "--genes",
@@ -313,7 +373,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output",
         type=str,
-        default="data/output/experiments/benchmark_fes.csv",
+        default=None,
         help="Caminho do arquivo CSV consolidado de saída.",
     )
     parser.add_argument(
@@ -370,10 +430,28 @@ def main() -> None:
     base_cfg.generations = args.max_fes
     base_cfg.fixed_size = parse_fixed_size(args.resolution)
 
-    if args.fitness is not None:
-        base_cfg.fitness_mode = args.fitness
     if args.genes is not None:
         base_cfg.num_genes = args.genes
+
+    if args.experiment is not None:
+        suite = EXPERIMENT_SUITES[args.experiment]
+        selected_algos = args.algos if args.algos is not None else list(suite["algos"])  # type: ignore[arg-type]
+        fitness_list = (
+            args.fitness
+            if args.fitness is not None
+            else list(suite["fitness_modes"])  # type: ignore[arg-type]
+        )
+        seeds = args.seeds if args.seeds is not None else list(range(15))
+        default_out = f"data/output/experiments/{args.experiment.lower()}_benchmark.csv"
+    else:
+        selected_algos = args.algos if args.algos is not None else list(DEFAULT_ALGOS)
+        fitness_list = (
+            args.fitness if args.fitness is not None else [base_cfg.fitness_mode]
+        )
+        seeds = args.seeds if args.seeds is not None else [0, 1, 2]
+        default_out = "data/output/experiments/benchmark_fes.csv"
+
+    out_csv_str = args.output if args.output is not None else default_out
 
     checkpoints = sorted({cp for cp in args.checkpoints if 0 < cp <= args.max_fes} | {args.max_fes})
     image_paths = _resolve_image_paths(
@@ -384,7 +462,6 @@ def main() -> None:
     if not image_paths:
         raise SystemExit("Nenhuma imagem encontrada para o experimento.")
 
-    # Pré-carrega todas as imagens garantindo EXATAMENTE a mesma resolução em todos os algoritmos
     prepared_targets: list[tuple[str, Image.Image]] = []
     for img_path in image_paths:
         pil_img = load_and_prepare_image(
@@ -400,24 +477,32 @@ def main() -> None:
                 f"Falha na padronização de resolução em {name}: {pil_img.size} != {base_cfg.fixed_size}"
             )
 
-    out_csv = Path(args.output)
+    out_csv = Path(out_csv_str)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     img_save_dir = out_csv.parent / "reconstructions"
     if args.save_images:
         img_save_dir.mkdir(parents=True, exist_ok=True)
 
-    total_runs = len(prepared_targets) * len(args.algos) * len(args.seeds)
+    total_runs = (
+        len(prepared_targets)
+        * len(fitness_list)
+        * len(selected_algos)
+        * len(seeds)
+    )
+    exp_tag = f" ({args.experiment})" if args.experiment else ""
     print(
-        f"=== EXPERIMENTO CIENTÍFICO EM LOTE ===\n"
+        f"=== EXPERIMENTO CIENTÍFICO EM LOTE{exp_tag} ===\n"
         f"Imagens ({len(prepared_targets)}): {', '.join(f'{n}({im.size[0]}x{im.size[1]})' for n, im in prepared_targets)}\n"
-        f"Algoritmos ({len(args.algos)}): {', '.join(args.algos)}\n"
-        f"Seeds ({len(args.seeds)}): {args.seeds}\n"
+        f"Algoritmos ({len(selected_algos)}): {', '.join(selected_algos)}\n"
+        f"Funções Guia ({len(fitness_list)}): {', '.join(fitness_list)}\n"
+        f"Seeds ({len(seeds)}): {seeds}\n"
         f"Orçamento: {args.max_fes} FES | Checkpoints: {checkpoints}\n"
-        f"Fitness Guia: {base_cfg.fitness_mode} | Formas: {base_cfg.num_genes} | Total de Runs: {total_runs}\n"
+        f"Formas: {base_cfg.num_genes} ({', '.join(base_cfg.shape_types)}) | Total de Runs: {total_runs}\n"
         f"CSV de Saída: {out_csv}\n"
     )
 
     csv_columns = [
+        "experiment",
         "algorithm",
         "image",
         "width",
@@ -429,16 +514,17 @@ def main() -> None:
         "generation",
         "fes",
         "rn_pct",
+        "residual_rn",
         "ssim",
         "psnr_db",
         "delta_e_lab",
+        "seam_delta_e_lab",
         "guided_loss",
         "evg_bytes",
         "elapsed_sec",
     ]
 
-    # Armazena métricas do checkpoint final para resumo estatístico no terminal
-    final_summary: dict[tuple[str, str], list[dict[str, float]]] = defaultdict(list)
+    final_summary: dict[tuple[str, str, str], list[dict[str, float]]] = defaultdict(list)
     run_counter = 0
     batch_t0 = time.perf_counter()
 
@@ -448,132 +534,141 @@ def main() -> None:
         fp.flush()
 
         for img_name, target_pil in prepared_targets:
-            for algo_preset in args.algos:
-                for seed in args.seeds:
-                    run_counter += 1
-                    run_cfg = apply_preset(base_cfg, algo_preset)
-                    run_cfg.seed = seed
+            for fit_mode in fitness_list:
+                for algo_preset in selected_algos:
+                    for seed in seeds:
+                        run_counter += 1
+                        run_cfg = apply_preset(base_cfg, algo_preset)
+                        run_cfg.fitness_mode = fit_mode
+                        run_cfg.seed = seed
 
-                    # Semente global idêntica para random e numpy antes de criar avaliador/motor
-                    set_global_seed(seed)
+                        set_global_seed(seed)
 
-                    evaluator = FitnessEvaluator(
-                        target_pil,
-                        mode=run_cfg.fitness_mode,  # type: ignore[arg-type]
-                        edge_weight=run_cfg.edge_weight,
-                        parsimony_weight=run_cfg.parsimony_weight,
-                    )
-                    engine = create_evolution_engine(run_cfg, evaluator)
-
-                    recorded_cps: set[int] = set()
-
-                    def _on_cp(eng: EvolutionaryAlgorithm, st: GenerationStats) -> None:
-                        if st.fes in recorded_cps:
-                            return
-                        recorded_cps.add(st.fes)
-                        evg_b, _ = measure_individual_bytes(
-                            eng.best_individual,
-                            evaluator,
-                            use_zlib=run_cfg.mo_use_zlib,
-                        )
-                        row = {
-                            "algorithm": algo_preset,
-                            "image": img_name,
-                            "width": evaluator.width,
-                            "height": evaluator.height,
-                            "seed": seed,
-                            "fitness_mode": run_cfg.fitness_mode,
-                            "num_genes": run_cfg.num_genes,
-                            "active_genes": eng.best_individual.num_active_genes,
-                            "generation": st.generation,
-                            "fes": st.fes,
-                            "rn_pct": f"{st.relative_fitness:.4f}",
-                            "ssim": f"{st.ssim:.6f}",
-                            "psnr_db": f"{st.psnr_db:.4f}",
-                            "delta_e_lab": f"{st.delta_e_lab:.4f}",
-                            "guided_loss": f"{st.loss:.6f}",
-                            "evg_bytes": evg_b,
-                            "elapsed_sec": f"{st.elapsed_sec:.4f}",
-                        }
-                        writer.writerow(row)
-                        if st.fes == checkpoints[-1]:
-                            final_summary[(img_name, algo_preset)].append(
-                                {
-                                    "rn_pct": st.relative_fitness,
-                                    "ssim": st.ssim,
-                                    "psnr_db": st.psnr_db,
-                                    "elapsed_sec": st.elapsed_sec,
-                                    "evg_bytes": float(evg_b),
-                                }
-                            )
-
-                    engine.set_checkpoints(checkpoints, on_checkpoint=_on_cp)
-                    engine.run(max_fes=args.max_fes, log_interval=args.max_fes + 1)
-
-                    # Garantia extra caso o orçamento seja menor que a população inicial
-                    if checkpoints[-1] not in recorded_cps:
-                        st_end = engine.record_metrics(fes_override=engine.fes)
-                        _on_cp(engine, st_end)
-
-                    fp.flush()
-
-                    last_rec = final_summary[(img_name, algo_preset)][-1]
-                    print(
-                        f"[{run_counter:3d}/{total_runs:3d}] {img_name:18s} | {algo_preset:14s} | "
-                        f"seed={seed:3d} | FES={engine.fes:7d} | "
-                        f"RN={last_rec['rn_pct']:6.2f}% | SSIM={last_rec['ssim']:.4f} | "
-                        f"PSNR={last_rec['psnr_db']:5.2f} dB | t={last_rec['elapsed_sec']:5.2f}s"
-                    )
-
-                    if args.save_images:
-                        tag = f"{img_name}_{algo_preset}_seed{seed}"
-                        hd = render_upscaled(
-                            engine.best_individual,
-                            evaluator.width,
-                            evaluator.height,
-                            scale=3,
-                            bg_color=evaluator.mean_bg_color,
-                        )
-                        save_comparison_panel(
+                        evaluator = FitnessEvaluator(
                             target_pil,
-                            hd,
-                            img_save_dir / f"{tag}_panel.png",
+                            mode=run_cfg.fitness_mode,  # type: ignore[arg-type]
+                            edge_weight=run_cfg.edge_weight,
+                            parsimony_weight=run_cfg.parsimony_weight,
                         )
-                        blob = serialize_individual(
-                            engine.best_individual,
-                            evaluator.width,
-                            evaluator.height,
-                            bg_color=evaluator.mean_bg_color,
-                            use_zlib=run_cfg.mo_use_zlib,
+                        engine = create_evolution_engine(run_cfg, evaluator)
+
+                        recorded_cps: set[int] = set()
+
+                        def _on_cp(eng: EvolutionaryAlgorithm, st: GenerationStats) -> None:
+                            if st.fes in recorded_cps:
+                                return
+                            recorded_cps.add(st.fes)
+                            evg_b, _ = measure_individual_bytes(
+                                eng.best_individual,
+                                evaluator,
+                                use_zlib=run_cfg.mo_use_zlib,
+                            )
+                            row = {
+                                "experiment": args.experiment or "custom",
+                                "algorithm": algo_preset,
+                                "image": img_name,
+                                "width": evaluator.width,
+                                "height": evaluator.height,
+                                "seed": seed,
+                                "fitness_mode": run_cfg.fitness_mode,
+                                "num_genes": run_cfg.num_genes,
+                                "active_genes": eng.best_individual.num_active_genes,
+                                "generation": st.generation,
+                                "fes": st.fes,
+                                "rn_pct": f"{st.relative_fitness:.4f}",
+                                "residual_rn": f"{(100.0 - st.relative_fitness):.4f}",
+                                "ssim": f"{st.ssim:.6f}",
+                                "psnr_db": f"{st.psnr_db:.4f}",
+                                "delta_e_lab": f"{st.delta_e_lab:.4f}",
+                                "seam_delta_e_lab": f"{st.seam_delta_e_lab:.4f}",
+                                "guided_loss": f"{st.loss:.6f}",
+                                "evg_bytes": evg_b,
+                                "elapsed_sec": f"{st.elapsed_sec:.4f}",
+                            }
+                            writer.writerow(row)
+                            if st.fes == checkpoints[-1]:
+                                final_summary[(img_name, fit_mode, algo_preset)].append(
+                                    {
+                                        "rn_pct": st.relative_fitness,
+                                        "ssim": st.ssim,
+                                        "psnr_db": st.psnr_db,
+                                        "delta_e_lab": st.delta_e_lab,
+                                        "seam_delta_e_lab": st.seam_delta_e_lab,
+                                        "elapsed_sec": st.elapsed_sec,
+                                    }
+                                )
+
+                        engine.set_checkpoints(checkpoints, on_checkpoint=_on_cp)
+                        engine.run(max_fes=args.max_fes, log_interval=args.max_fes + 1)
+
+                        if checkpoints[-1] not in recorded_cps:
+                            st_end = engine.record_metrics(fes_override=engine.fes)
+                            _on_cp(engine, st_end)
+
+                        fp.flush()
+
+                        last_rec = final_summary[(img_name, fit_mode, algo_preset)][-1]
+                        print(
+                            f"[{run_counter:3d}/{total_runs:3d}] {img_name:16s} | {fit_mode:15s} | "
+                            f"{algo_preset:16s} | seed={seed:2d} | FES={engine.fes:7d} | "
+                            f"S={last_rec['rn_pct']:6.2f}% | SSIM={last_rec['ssim']:.4f} | "
+                            f"PSNR={last_rec['psnr_db']:5.2f}dB | ΔE={last_rec['delta_e_lab']:5.2f} | "
+                            f"t={last_rec['elapsed_sec']:5.2f}s"
                         )
-                        (img_save_dir / f"{tag}.evg").write_bytes(blob)
+
+                        if args.save_images:
+                            tag = f"{img_name}_{fit_mode}_{algo_preset}_seed{seed}"
+                            hd = render_upscaled(
+                                engine.best_individual,
+                                evaluator.width,
+                                evaluator.height,
+                                scale=3,
+                                bg_color=evaluator.mean_bg_color,
+                            )
+                            save_comparison_panel(
+                                target_pil,
+                                hd,
+                                img_save_dir / f"{tag}_panel.png",
+                            )
+                            blob = serialize_individual(
+                                engine.best_individual,
+                                evaluator.width,
+                                evaluator.height,
+                                bg_color=evaluator.mean_bg_color,
+                                use_zlib=run_cfg.mo_use_zlib,
+                            )
+                            (img_save_dir / f"{tag}.evg").write_bytes(blob)
 
     total_elapsed = time.perf_counter() - batch_t0
     print(f"\n=== RESUMO ESTATÍSTICO FINAL @ {checkpoints[-1]} FES (Tempo Total: {total_elapsed:.1f}s) ===")
     for img_name, _ in prepared_targets:
-        print(f"\nImagem: {img_name}")
-        berg_rows = final_summary.get((img_name, "berg_1plus1"), [])
-        berg_rn_mean = (
-            statistics.mean(r["rn_pct"] for r in berg_rows) if berg_rows else None
-        )
-        for algo_preset in args.algos:
-            rows = final_summary.get((img_name, algo_preset), [])
-            if not rows:
-                continue
-            rn_m = statistics.mean(r["rn_pct"] for r in rows)
-            rn_s = statistics.stdev([r["rn_pct"] for r in rows]) if len(rows) > 1 else 0.0
-            ss_m = statistics.mean(r["ssim"] for r in rows)
-            ps_m = statistics.mean(r["psnr_db"] for r in rows)
-            tm_m = statistics.mean(r["elapsed_sec"] for r in rows)
-            gain_str = (
-                f" (Ganho vs Berg: {rn_m - berg_rn_mean:+.2f}%)"
-                if (berg_rn_mean is not None and algo_preset != "berg_1plus1")
-                else ""
+        for fit_mode in fitness_list:
+            print(f"\nImagem: {img_name} | Guia: {fit_mode}")
+            berg_rows = final_summary.get((img_name, fit_mode, "berg_1plus1"), [])
+            berg_ssim = (
+                statistics.mean(r["ssim"] for r in berg_rows) if berg_rows else None
             )
-            print(
-                f"  • {algo_preset:14s}: RN = {rn_m:6.2f}% ± {rn_s:4.2f}% | "
-                f"SSIM = {ss_m:.4f} | PSNR = {ps_m:5.2f} dB | Tempo = {tm_m:5.2f}s{gain_str}"
-            )
+            for algo_preset in selected_algos:
+                rows = final_summary.get((img_name, fit_mode, algo_preset), [])
+                if not rows:
+                    continue
+                rn_m = statistics.mean(r["rn_pct"] for r in rows)
+                ss_m = statistics.mean(r["ssim"] for r in rows)
+                ss_s = statistics.stdev([r["ssim"] for r in rows]) if len(rows) > 1 else 0.0
+                ps_m = statistics.mean(r["psnr_db"] for r in rows)
+                de_m = statistics.mean(r["delta_e_lab"] for r in rows)
+                sm_m = statistics.mean(r["seam_delta_e_lab"] for r in rows)
+                tm_m = statistics.mean(r["elapsed_sec"] for r in rows)
+                gain_str = (
+                    f" (ΔSSIM vs Berg: {ss_m - berg_ssim:+.4f})"
+                    if (berg_ssim is not None and algo_preset != "berg_1plus1")
+                    else ""
+                )
+                print(
+                    f"  • {algo_preset:16s}: SSIM={ss_m:.4f}±{ss_s:.4f} | "
+                    f"PSNR={ps_m:5.2f}dB | ΔE*={de_m:5.2f} (Costura={sm_m:5.2f}) | "
+                    f"S={rn_m:6.2f}% | t={tm_m:5.2f}s{gain_str}"
+                )
 
     print(f"\n[Concluído] Tabela completa de checkpoints salva em: {out_csv}")
 

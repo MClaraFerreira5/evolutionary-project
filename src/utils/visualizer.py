@@ -98,6 +98,7 @@ def save_metrics_report(
         f"PSNR (dB) = {stats.psnr_db:.2f}",
         f"SSIM = {stats.ssim:.4f}",
         f"CIELAB Mean Delta-E = {stats.delta_e_lab:.2f}",
+        f"CIELAB Seam Border Delta-E (2x2) = {stats.seam_delta_e_lab:.2f}",
         f"Guided Loss = {stats.loss:.4f}",
         f"Elapsed Seconds = {stats.elapsed_sec:.2f}",
         f"Algorithm = {config.algorithm}",
@@ -811,6 +812,7 @@ def launch_gui(config: ProjectConfig) -> None:
                         elapsed_sec=now - self.algo.start_time,
                         ssim=stats_dict["ssim"],
                         delta_e_lab=stats_dict["delta_e_lab"],
+                        seam_delta_e_lab=stats_dict["seam_delta_e_lab"],
                         fes=self.algo.fes,
                     )
                     with self._lock:

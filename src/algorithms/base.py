@@ -22,6 +22,7 @@ class GenerationStats:
     elapsed_sec: float
     ssim: float = 0.0
     delta_e_lab: float = 0.0
+    seam_delta_e_lab: float = 0.0
     fes: int = 0
 
 
@@ -166,6 +167,7 @@ class EvolutionaryAlgorithm:
             elapsed_sec=time.perf_counter() - self.start_time,
             ssim=metrics["ssim"],
             delta_e_lab=metrics["delta_e_lab"],
+            seam_delta_e_lab=metrics["seam_delta_e_lab"],
             fes=self.fes if fes_override is None else int(fes_override),
         )
         self.history.append(stats)
